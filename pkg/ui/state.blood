@@ -1,0 +1,352 @@
+namespace bloom.ui
+
+/// Primary Enterprise IM navigation view selected in the left rail.
+@derive(Copy, Eq, Hash, Show)
+pub enum NavTab {
+    Chat,
+    Threads,
+    People,
+    Pinned,
+}
+
+/// Contextual right-hand panel state in the Chat workspace.
+@derive(Eq, Show)
+pub enum RightPanel {
+    Closed,
+    Thread { message_id: str },
+    ChannelInfo,
+}
+
+/// Live local-first sync connection indicator displayed in the rail and sidebar header.
+@derive(Copy, Eq, Show)
+pub enum SyncIndicator {
+    LocalReady,
+    Synced,
+    Syncing { pending: u64 },
+    Offline { pending: u64 },
+}
+
+/// Outbound IM mutation emitted by UI interactions so `bloom-desktop` can persist
+/// optimistically into SQLite (`bloom.sync`) without coupling `bloom.ui` to I/O.
+@derive(Eq, Show)
+pub enum UiIntent {
+    SendMessage { channel_id: str, thread_root_id: str, message_id: str, body: str },
+    ToggleReaction { message_id: str, emoji: str, active: bool },
+    MarkChannelRead { channel_id: str, last_read_seq: i64 },
+}
+
+/// Complete reactive state of the Bloom Enterprise IM desktop client.
+pub struct AppState {
+    pub theme: ui.tokens.Theme,
+    pub active_tab: NavTab,
+    pub workspace: bloom.core.Workspace,
+    pub current_user_id: str,
+    pub users: Vec<bloom.core.User>,
+    pub channels: Vec<bloom.core.Channel>,
+    pub messages: Vec<bloom.core.Message>,
+    pub selected_channel_id: str,
+    pub right_panel: RightPanel,
+    pub palette_open: bool,
+    pub palette_query: str,
+    pub composer_draft: str,
+    pub thread_draft: str,
+    pub sync_indicator: SyncIndicator,
+    pub head_seq: i64,
+    pub next_local_seq: u64,
+    pub pending_intents: Vec<UiIntent>,
+}
+
+/// All declarative user actions routed through `update_state`.
+pub enum Msg {
+    SelectTab { tab: NavTab },
+    SelectChannel { channel_id: str },
+    OpenThread { channel_id: str, message_id: str },
+    ToggleChannelInfo,
+    CloseRightPanel,
+    ToggleReaction { message_id: str, emoji: str },
+    ToggleTheme,
+    TogglePalette,
+    CloseOverlays,
+    SetPaletteQuery { query: str },
+    SetComposerDraft { text: str },
+    SendChannelMessage,
+    SetThreadDraft { text: str },
+    SendThreadReply,
+    OpenDirectMessage { user_id: str },
+    JumpToMessage { channel_id: str, message_id: str },
+    Noop,
+}
+
+pub fn AppState.find_user(s: AppState, user_id: str) -> Option<bloom.core.User> {
+    for u in s.users {
+        if u.id == user_id { return .Some(u.clone()) }
+    }
+    .None
+}
+
+pub fn AppState.find_channel(s: AppState, channel_id: str) -> Option<bloom.core.Channel> {
+    for c in s.channels {
+        if c.id == channel_id { return .Some(c.clone()) }
+    }
+    .None
+}
+
+pub fn AppState.selected_channel(s: AppState) -> Option<bloom.core.Channel> {
+    match s.find_channel(s.selected_channel_id) {
+        .Some(c) => .Some(c)
+        .None => if !s.channels.is_empty() { .Some(s.channels[0].clone()) } else { .None }
+    }
+}
+
+pub fn AppState.total_unread_messages(s: AppState) -> i64 {
+    let total: i64 = 0
+    for ch in s.channels {
+        if !ch.is_muted { total += ch.unread_count }
+    }
+    total
+}
+
+pub fn AppState.active_thread_count(s: AppState) -> i64 {
+    let total: i64 = 0
+    for m in s.messages {
+        if m.thread_root_id.is_empty() && m.reply_count > 0 && !m.is_deleted {
+            total += 1
+        }
+    }
+    total
+}
+
+pub fn AppState.pinned_message_count(s: AppState) -> i64 {
+    let total: i64 = 0
+    for m in s.messages {
+        if m.is_pinned && !m.is_deleted {
+            total += 1
+        }
+    }
+    total
+}
+
+pub fn AppState.online_user_count(s: AppState) -> u64 {
+    let n: u64 = 0
+    for u in s.users {
+        if u.presence == .Online {
+            n += 1
+        }
+    }
+    n
+}
+
+/// Pure state transition function for all Bloom Enterprise IM interactions.
+pub fn update_state(mut s: AppState, move msg: Msg, mut _cmds: ui.Cmds<Msg>) {
+    match move msg {
+        .SelectTab { tab } => {
+            s.active_tab = tab
+            s.palette_open = false
+        }
+        .SelectChannel { channel_id } => {
+            s.active_tab = .Chat
+            s.selected_channel_id = channel_id.clone()
+            s.right_panel = .Closed
+            s.palette_open = false
+            for i in 0..s.channels.len() {
+                if s.channels[i].id == channel_id {
+                    let last_seq = s.channels[i].last_seq
+                    s.channels[i].unread_count = 0
+                    s.channels[i].mention_count = 0
+                    s.pending_intents.push(UiIntent.MarkChannelRead { channel_id: channel_id.clone(), last_read_seq: last_seq })
+                    break
+                }
+            }
+        }
+        .OpenThread { channel_id, message_id } => {
+            s.active_tab = .Chat
+            if !channel_id.is_empty() {
+                s.selected_channel_id = channel_id
+            }
+            s.right_panel = .Thread { message_id }
+            s.palette_open = false
+        }
+        .ToggleChannelInfo => {
+            s.right_panel = match s.right_panel {
+                .ChannelInfo => .Closed
+                _ => .ChannelInfo
+            }
+        }
+        .CloseRightPanel => {
+            s.right_panel = .Closed
+        }
+        .ToggleReaction { message_id, emoji } => {
+            for i in 0..s.messages.len() {
+                if s.messages[i].id != message_id { continue }
+                let found = false
+                let now_active = true
+                let remove_ix: Option<u64> = .None
+                for j in 0..s.messages[i].reactions.len() {
+                    if s.messages[i].reactions[j].emoji == emoji {
+                        found = true
+                        if s.messages[i].reactions[j].reacted_by_me {
+                            s.messages[i].reactions[j].reacted_by_me = false
+                            s.messages[i].reactions[j].count -= 1
+                            now_active = false
+                            if s.messages[i].reactions[j].count <= 0 {
+                                remove_ix = .Some(j)
+                            }
+                        } else {
+                            s.messages[i].reactions[j].reacted_by_me = true
+                            s.messages[i].reactions[j].count += 1
+                            now_active = true
+                        }
+                        break
+                    }
+                }
+                if remove_ix is .Some(ix) {
+                    let _ = s.messages[i].reactions.remove(ix) ?? bloom.core.ReactionGroup { emoji: "", count: 0, reacted_by_me: false }
+                } else if !found {
+                    s.messages[i].reactions.push(bloom.core.ReactionGroup {
+                        emoji: emoji.clone()
+                        count: 1
+                        reacted_by_me: true
+                    })
+                }
+                s.pending_intents.push(UiIntent.ToggleReaction {
+                    message_id: message_id.clone()
+                    emoji: emoji.clone()
+                    active: now_active
+                })
+                break
+            }
+        }
+        .ToggleTheme => {
+            s.theme = match s.theme {
+                ui.tokens.Theme.Dark => ui.tokens.Theme.Light
+                ui.tokens.Theme.Light => ui.tokens.Theme.Dark
+            }
+        }
+        .TogglePalette => {
+            s.palette_open = !s.palette_open
+            if !s.palette_open {
+                s.palette_query = ""
+            }
+        }
+        .CloseOverlays => {
+            if s.palette_open {
+                s.palette_open = false
+                s.palette_query = ""
+            } else {
+                s.right_panel = .Closed
+            }
+        }
+        .SetPaletteQuery { query } => {
+            s.palette_query = query
+        }
+        .SetComposerDraft { text } => {
+            s.composer_draft = text
+        }
+        .SendChannelMessage => {
+            let body = s.composer_draft.trim()
+            if body.is_empty() { return }
+            s.next_local_seq += 1
+            s.head_seq += 1
+            let msg_id = "msg_local_${s.next_local_seq}"
+            let ch_id = s.selected_channel_id.clone()
+            let seq = s.head_seq
+            s.messages.push(bloom.core.Message {
+                id: msg_id.clone()
+                workspace_id: s.workspace.id.clone()
+                channel_id: ch_id.clone()
+                sender_id: s.current_user_id.clone()
+                thread_root_id: ""
+                kind: .Text
+                body: body.clone()
+                code_snippet: ""
+                attachment_name: ""
+                attachment_meta: ""
+                created_at_ms: 1798089900000 + (s.next_local_seq.to_i64() * 1000)
+                edited_at_ms: 0
+                is_deleted: false
+                is_pinned: false
+                seq
+                client_op_id: "op_local_${s.next_local_seq}"
+                reply_count: 0
+                reactions: []
+            })
+            s.composer_draft = ""
+            s.pending_intents.push(UiIntent.SendMessage {
+                channel_id: ch_id
+                thread_root_id: ""
+                message_id: msg_id
+                body
+            })
+        }
+        .SetThreadDraft { text } => {
+            s.thread_draft = text
+        }
+        .SendThreadReply => {
+            let root_id = match s.right_panel {
+                .Thread { message_id } => message_id.clone()
+                _ => return
+            }
+            let body = s.thread_draft.trim()
+            if body.is_empty() { return }
+            s.next_local_seq += 1
+            s.head_seq += 1
+            let msg_id = "msg_local_${s.next_local_seq}"
+            let ch_id = s.selected_channel_id.clone()
+            let seq = s.head_seq
+            s.messages.push(bloom.core.Message {
+                id: msg_id.clone()
+                workspace_id: s.workspace.id.clone()
+                channel_id: ch_id.clone()
+                sender_id: s.current_user_id.clone()
+                thread_root_id: root_id.clone()
+                kind: .Text
+                body: body.clone()
+                code_snippet: ""
+                attachment_name: ""
+                attachment_meta: ""
+                created_at_ms: 1798090200000 + (s.next_local_seq.to_i64() * 1000)
+                edited_at_ms: 0
+                is_deleted: false
+                is_pinned: false
+                seq
+                client_op_id: "op_local_${s.next_local_seq}"
+                reply_count: 0
+                reactions: []
+            })
+            for i in 0..s.messages.len() {
+                if s.messages[i].id == root_id {
+                    s.messages[i].reply_count += 1
+                    break
+                }
+            }
+            s.thread_draft = ""
+            s.pending_intents.push(UiIntent.SendMessage {
+                channel_id: ch_id
+                thread_root_id: root_id
+                message_id: msg_id
+                body
+            })
+        }
+        .OpenDirectMessage { user_id } => {
+            s.active_tab = .Chat
+            s.palette_open = false
+            s.right_panel = .Closed
+            for ch in s.channels {
+                if ch.kind == .Direct && ch.peer_user_id == user_id {
+                    s.selected_channel_id = ch.id.clone()
+                    return
+                }
+            }
+        }
+        .JumpToMessage { channel_id, message_id } => {
+            s.active_tab = .Chat
+            s.selected_channel_id = channel_id
+            s.palette_open = false
+            s.palette_query = ""
+            if !message_id.is_empty() {
+                s.right_panel = .Thread { message_id }
+            }
+        }
+        .Noop => ()
+    }
+}

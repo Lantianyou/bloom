@@ -1,0 +1,150 @@
+namespace bloom.storage
+
+/// Portable relational IM schema shared across SQLite (`bsqlite`) and PostgreSQL (`pg`).
+pub fn server_migrations() -> Vec<sql.Migration> {
+    [
+        sql.Migration {
+            version: 1
+            name: "create_im_core_tables"
+            up: """
+CREATE TABLE workspaces (
+    id TEXT PRIMARY KEY,
+    slug TEXT NOT NULL UNIQUE,
+    name TEXT NOT NULL,
+    icon_text TEXT NOT NULL,
+    created_at_ms BIGINT NOT NULL
+);
+
+CREATE TABLE users (
+    id TEXT PRIMARY KEY,
+    workspace_id TEXT NOT NULL,
+    handle TEXT NOT NULL,
+    display_name TEXT NOT NULL,
+    title TEXT NOT NULL,
+    avatar_initials TEXT NOT NULL,
+    avatar_color BIGINT NOT NULL,
+    presence TEXT NOT NULL,
+    status_text TEXT NOT NULL,
+    UNIQUE(workspace_id, handle)
+);
+
+CREATE TABLE channels (
+    id TEXT PRIMARY KEY,
+    workspace_id TEXT NOT NULL,
+    section TEXT NOT NULL,
+    name TEXT NOT NULL,
+    topic TEXT NOT NULL,
+    kind TEXT NOT NULL,
+    member_count BIGINT NOT NULL,
+    is_starred INTEGER NOT NULL,
+    is_muted INTEGER NOT NULL,
+    last_seq BIGINT NOT NULL,
+    peer_user_id TEXT NOT NULL
+);
+
+CREATE TABLE messages (
+    id TEXT PRIMARY KEY,
+    workspace_id TEXT NOT NULL,
+    channel_id TEXT NOT NULL,
+    sender_id TEXT NOT NULL,
+    thread_root_id TEXT NOT NULL,
+    kind TEXT NOT NULL,
+    body TEXT NOT NULL,
+    code_snippet TEXT NOT NULL,
+    attachment_name TEXT NOT NULL,
+    attachment_meta TEXT NOT NULL,
+    created_at_ms BIGINT NOT NULL,
+    edited_at_ms BIGINT NOT NULL,
+    is_deleted INTEGER NOT NULL,
+    is_pinned INTEGER NOT NULL,
+    seq BIGINT NOT NULL,
+    client_op_id TEXT NOT NULL
+);
+
+CREATE INDEX idx_messages_channel_seq ON messages(channel_id, seq);
+CREATE INDEX idx_messages_thread_root ON messages(thread_root_id, seq);
+
+CREATE TABLE message_reactions (
+    message_id TEXT NOT NULL,
+    user_id TEXT NOT NULL,
+    emoji TEXT NOT NULL,
+    updated_seq BIGINT NOT NULL,
+    PRIMARY KEY (message_id, user_id, emoji)
+);
+
+CREATE TABLE read_cursors (
+    user_id TEXT NOT NULL,
+    channel_id TEXT NOT NULL,
+    last_read_seq BIGINT NOT NULL,
+    PRIMARY KEY (user_id, channel_id)
+);
+
+CREATE TABLE sync_events (
+    seq BIGINT PRIMARY KEY,
+    workspace_id TEXT NOT NULL,
+    op_kind TEXT NOT NULL,
+    entity_id TEXT NOT NULL,
+    channel_id TEXT NOT NULL,
+    actor_id TEXT NOT NULL,
+    client_op_id TEXT NOT NULL,
+    payload_json TEXT NOT NULL,
+    created_at_ms BIGINT NOT NULL
+);
+
+CREATE INDEX idx_sync_events_ws_seq ON sync_events(workspace_id, seq);
+
+CREATE TABLE idempotency_keys (
+    workspace_id TEXT NOT NULL,
+    client_op_id TEXT NOT NULL,
+    seq BIGINT NOT NULL,
+    entity_id TEXT NOT NULL,
+    PRIMARY KEY (workspace_id, client_op_id)
+);
+"""
+        },
+    ]
+}
+
+/// Local-first desktop SQLite migrations: IM tables + local outbox, sync cursor, and FTS5 index.
+pub fn local_migrations() -> Vec<sql.Migration> {
+    let ms = server_migrations()
+    ms.push(sql.Migration {
+        version: 2
+        name: "create_local_first_tables"
+        up: """
+CREATE TABLE local_outbox (
+    client_op_id TEXT PRIMARY KEY,
+    workspace_id TEXT NOT NULL,
+    op_kind TEXT NOT NULL,
+    channel_id TEXT NOT NULL,
+    entity_id TEXT NOT NULL,
+    payload_json TEXT NOT NULL,
+    created_at_ms BIGINT NOT NULL,
+    attempts BIGINT NOT NULL
+);
+
+CREATE TABLE local_sync_state (
+    workspace_id TEXT PRIMARY KEY,
+    last_pulled_seq BIGINT NOT NULL,
+    last_synced_at_ms BIGINT NOT NULL
+);
+
+CREATE VIRTUAL TABLE messages_fts USING fts5(
+    message_id,
+    channel_id,
+    body
+);
+"""
+    })
+    ms
+}
+
+/// Applies portable server migrations on the active `sql.Db` (PostgreSQL or SQLite).
+pub fn init_server_schema() -> u64 needs { sql.Db } fails { sql.Error } {
+    sql.migrate(server_migrations())?
+}
+
+/// Applies local-first SQLite migrations on the desktop client's `sql.Db`.
+pub fn init_local_schema() -> u64 needs { sql.Db } fails { sql.Error } {
+    sql.migrate(local_migrations())?
+}

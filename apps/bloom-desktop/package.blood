@@ -1,0 +1,19 @@
+/// Bloom native desktop application: GPU UI + local SQLite store + HTTP/WS sync + screenshot mode.
+Package {
+    name: "bloom-desktop"
+    entry: "bloom_desktop.main"
+    caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio, .Tty]
+    test_caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio, .Tty]
+    deps: [
+        Dep { name: "bloom.core" },
+        Dep { name: "bloom.protocol" },
+        Dep { name: "bloom.storage", caps: [.Clock] },
+        Dep { name: "bloom.sync", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] },
+        Dep { name: "bloom.ui" },
+        Dep { name: "sql", source: .Blood, caps: [.Clock] },
+        Dep { name: "sql.sqlite", source: .Blood, caps: [.Clock, .Fs, .Stdio] },
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] },
+        Dep { name: "ui", allow_ffi: true },
+        Dep { name: "ui.tokens" },
+    ]
+}

@@ -1,0 +1,23 @@
+namespace bloom.core
+
+/// Typed recoverable domain errors shared across core, protocol, sync, and server layers.
+@derive(Eq, Show)
+pub enum DomainError {
+    NotFound { entity: str },
+    InvalidInput { message: str },
+    Unauthorized,
+    Forbidden,
+    Conflict { message: str },
+    Internal { message: str },
+}
+
+pub fn DomainError.message(e: DomainError) -> str {
+    match e {
+        .NotFound { entity } => "not found: $entity"
+        .InvalidInput { message } => message.clone()
+        .Unauthorized => "unauthorized"
+        .Forbidden => "forbidden"
+        .Conflict { message } => message.clone()
+        .Internal { message } => message.clone()
+    }
+}

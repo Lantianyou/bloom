@@ -1,0 +1,270 @@
+namespace bloom.ui
+
+/// Root draw entry for Bloom Enterprise IM Desktop.
+/// Composes the 4-zone native IM shell (Primary Rail + Channel Sidebar + Main Canvas + Contextual Drawer)
+/// plus the floating `Cmd+K` Fuzzy Command Palette overlay.
+pub fn draw_app(s: AppState, mut v: ui.View<Msg>) {
+    let pal = palette(s.theme)
+    let root_st = v.style(ui.Style { bg: .Some(pal.bg_canvas), corners: .Sharp })
+
+    v.stack("bloom_root", ui.Box { style: root_st, w: .Fill, h: .Fill }) { mut v =>
+        // Global IM keyboard shortcuts
+        v.key(ui.KeyIn.Char { ch: 107u32 }, ui.Mods { cmd: true }, Msg.TogglePalette) // Cmd/Ctrl+K
+        v.key(ui.KeyIn.Char { ch: 49u32 }, ui.Mods { cmd: true }, Msg.SelectTab { tab: .Chat })
+        v.key(ui.KeyIn.Char { ch: 50u32 }, ui.Mods { cmd: true }, Msg.SelectTab { tab: .Threads })
+        v.key(ui.KeyIn.Char { ch: 51u32 }, ui.Mods { cmd: true }, Msg.SelectTab { tab: .People })
+        v.key(ui.KeyIn.Char { ch: 52u32 }, ui.Mods { cmd: true }, Msg.SelectTab { tab: .Pinned })
+        v.key(ui.KeyIn.Char { ch: 108u32 }, ui.Mods { cmd: true, shift: true }, Msg.ToggleTheme)
+        v.key(ui.KeyIn.Escape, ui.Mods {}, Msg.CloseOverlays)
+
+        v.row("shell", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+            draw_primary_rail(s, pal, mut v)
+            hairline_v(mut v, "rail_div", pal)
+            draw_sidebar(s, pal, mut v)
+            hairline_v(mut v, "side_div", pal)
+
+            match s.active_tab {
+                .Chat => draw_messages_workspace(s, pal, mut v)
+                .Threads => draw_threads_hub(s, pal, mut v)
+                .People => draw_people_directory(s, pal, mut v)
+                .Pinned => draw_pinned_messages(s, pal, mut v)
+            }
+        }
+
+        if s.palette_open {
+            draw_command_palette(s, pal, mut v)
+        }
+    }
+}
+
+priv fn draw_primary_rail(s: AppState, pal: Palette, mut v: ui.View<Msg>) {
+    let rail_st = v.style(ui.Style {
+        bg: .Some(pal.bg_rail)
+        corners: .Sharp
+        pad: ui.Insets { left: 0.0, top: 14.0, right: 0.0, bottom: 14.0, specified: true }
+    })
+    v.col("rail", ui.Box { style: rail_st, w: .Fixed { pt: 62.0 }, h: .Fill, align: .Center, gap: 10.0 }) { mut v =>
+        bloom_mark(mut v, "logo", 36.0, pal)
+        v.spacer("logo_gap", .Fill, .Fixed { pt: 6.0 })
+
+        let unread_msgs = s.total_unread_messages()
+        let active_threads = s.active_thread_count()
+        draw_rail_button(mut v, "nav_chat", .Messages, "Chat", s.active_tab == .Chat, unread_msgs, pal, Msg.SelectTab { tab: .Chat })
+        draw_rail_button(mut v, "nav_th", .Thread, "Threads", s.active_tab == .Threads, active_threads, pal, Msg.SelectTab { tab: .Threads })
+        draw_rail_button(mut v, "nav_ppl", .People, "People", s.active_tab == .People, 0, pal, Msg.SelectTab { tab: .People })
+        draw_rail_button(mut v, "nav_pin", .Pin, "Pinned", s.active_tab == .Pinned, 0, pal, Msg.SelectTab { tab: .Pinned })
+
+        v.spacer("rail_flex", .Fill, .Fill)
+
+        // Sync heartbeat dot
+        let sync_col = match s.sync_indicator {
+            .Synced | .LocalReady => pal.ok
+            .Syncing { .. } => pal.warn
+            .Offline { .. } => pal.text_muted
+        }
+        let sync_ring = v.style(ui.Style {
+            bg: .Some(sync_col.with_alpha(0.16))
+            corners: .Circle
+            pad: ui.Insets.all(4.0)
+        })
+        v.row("sync_dot", ui.Box { style: sync_ring, w: .Fixed { pt: 16.0 }, h: .Fixed { pt: 16.0 }, align: .Center, justify: .Center }) { mut v =>
+            let inner = v.style(ui.Style { bg: .Some(sync_col), corners: .Circle })
+            v.rect("core", ui.Box { style: inner, w: .Fixed { pt: 7.0 }, h: .Fixed { pt: 7.0 } })
+        }
+
+        // Theme toggle button (Sun / Moon)
+        let theme_btn = v.style(ui.Style {
+            bg: .Some(ui.Color.clear())
+            hover_bg: .Some(pal.bg_hover)
+            corners: .Squircle
+            radius: 10.0
+        })
+        v.row("theme_toggle", ui.Box { style: theme_btn, w: .Fixed { pt: 38.0 }, h: .Fixed { pt: 38.0 }, align: .Center, justify: .Center }) { mut v =>
+            let icon: IconKind = match s.theme {
+                ui.tokens.Theme.Dark => .Sun
+                ui.tokens.Theme.Light => .Moon
+            }
+            draw_icon(mut v, "th_ic", icon, 17.0, pal.text_secondary)
+        }
+        v.on_click(Msg.ToggleTheme)
+
+        match s.find_user(s.current_user_id) {
+            .Some(me) => user_avatar(mut v, "me_av", me.avatar_initials, me.avatar_color, 34.0, .Some(me.presence), pal.bg_rail, pal)
+            .None => ()
+        }
+    }
+}
+
+priv fn draw_rail_button(
+    mut v: ui.View<Msg>,
+    key: str,
+    icon: IconKind,
+    label: str,
+    active: bool,
+    badge: i64,
+    pal: Palette,
+    move msg: Msg,
+) {
+    let bg = if active { pal.rail_active_bg } else { ui.Color.clear() }
+    let fg = if active { pal.accent } else { pal.text_secondary }
+    let btn_st = v.style(ui.Style {
+        bg: .Some(bg)
+        hover_bg: .Some(if active { pal.rail_active_bg } else { pal.bg_hover })
+        corners: .Squircle
+        radius: 11.0
+    })
+    v.stack(key, ui.Box { w: .Fixed { pt: 62.0 }, h: .Fixed { pt: 48.0 }, align: .Center, justify: .Center }) { mut v =>
+        if active {
+            let ind_st = v.style(ui.Style { bg: .Some(pal.accent), corners: .Capsule })
+            v.row("act_bar_wrap", ui.Box { w: .Fixed { pt: 62.0 }, h: .Fixed { pt: 48.0 }, align: .Center, justify: .Start }) { mut v =>
+                v.rect("act_bar", ui.Box { style: ind_st, w: .Fixed { pt: 3.0 }, h: .Fixed { pt: 22.0 } })
+            }
+        }
+        v.col("btn", ui.Box { style: btn_st, w: .Fixed { pt: 46.0 }, h: .Fixed { pt: 46.0 }, align: .Center, justify: .Center, gap: 3.0 }) { mut v =>
+            draw_icon(mut v, "ic", icon, 17.0, fg)
+            let lbl_st = v.style(ui.Style { font: font_medium(9.5), color: .Some(fg) })
+            v.text("lbl", label, lbl_st)
+        }
+        v.on_click(move msg)
+
+        if badge > 0 {
+            let dot_st = v.style(ui.Style {
+                bg: .Some(pal.danger)
+                border: .Some(pal.bg_rail)
+                border_w: 1.5
+                corners: .Capsule
+                pad: ui.Insets.xy(4.0, 0.5)
+            })
+            v.row("b_pos", ui.Box { w: .Fixed { pt: 52.0 }, h: .Fixed { pt: 46.0 }, align: .Start, justify: .End }) { mut v =>
+                v.row("b_chip", ui.Box { style: dot_st, w: .Hug, h: .Fixed { pt: 14.0 }, align: .Center }) { mut v =>
+                    let bt = v.style(ui.Style { font: font_bold(9.0), color: .Some(pal.accent_fg) })
+                    v.text("n", "$badge", bt)
+                }
+            }
+        }
+    }
+}
+
+priv fn draw_sidebar(s: AppState, pal: Palette, mut v: ui.View<Msg>) {
+    let side_st = v.style(ui.Style { bg: .Some(pal.bg_sidebar), corners: .Sharp })
+    v.col("sidebar", ui.Box { style: side_st, w: .Fixed { pt: 248.0 }, h: .Fill }) { mut v =>
+        // Workspace header (52 pt aligned with main pane header)
+        let hdr_st = v.style(ui.Style { pad: ui.Insets.xy(14.0, 0.0) })
+        v.row("ws_hdr", ui.Box { style: hdr_st, w: .Fill, h: .Fixed { pt: 52.0 }, align: .Center, gap: 8.0 }) { mut v =>
+            v.col("ws_titles", ui.Box { w: .Fill, h: .Hug, gap: 1.0 }) { mut v =>
+                let name_st = v.style(ui.Style { font: font_bold(14.5), color: .Some(pal.text_primary) })
+                v.text("ws_name", s.workspace.name, name_st)
+                let sync_txt = match s.sync_indicator {
+                    .Synced => "Local-first · Synced #${s.head_seq}"
+                    .LocalReady => "SQLite Local · Ready"
+                    .Syncing { pending } => "Syncing $pending ops..."
+                    .Offline { pending } => "Offline · $pending queued"
+                }
+                let sub_st = v.style(ui.Style { font: font_regular(10.5), color: .Some(pal.text_muted) })
+                v.text("ws_sub", sync_txt, sub_st)
+            }
+            let badge_st = v.style(ui.Style {
+                bg: .Some(pal.ok_soft)
+                corners: .Capsule
+                pad: ui.Insets.xy(6.0, 2.0)
+            })
+            v.row("live_pill", ui.Box { style: badge_st, w: .Hug, h: .Hug, align: .Center }) { mut v =>
+                let st_txt = v.style(ui.Style { font: font_medium(10.0), color: .Some(pal.ok) })
+                v.text("l", "SQLite", st_txt)
+            }
+        }
+        hairline_h(mut v, "ws_div", pal)
+
+        // Quick Search trigger (Raycast-style Cmd+K bar)
+        let search_wrap = v.style(ui.Style { pad: ui.Insets { left: 12.0, top: 10.0, right: 12.0, bottom: 8.0, specified: true } })
+        v.col("search_wrap", ui.Box { style: search_wrap, w: .Fill, h: .Hug }) { mut v =>
+            let search_st = v.style(ui.Style {
+                bg: .Some(pal.bg_elevated)
+                hover_bg: .Some(pal.bg_hover)
+                border: .Some(pal.border_subtle)
+                border_w: 1.0
+                radius: 8.0
+                pad: ui.Insets.xy(9.0, 6.0)
+            })
+            v.row("cmd_k_bar", ui.Box { style: search_st, w: .Fill, h: .Fixed { pt: 32.0 }, align: .Center, gap: 7.0 }) { mut v =>
+                draw_icon(mut v, "s_ic", .Search, 13.5, pal.text_muted)
+                let ph_st = v.style(ui.Style { font: font_regular(12.0), color: .Some(pal.text_muted) })
+                v.text_box("ph", "Jump to channel or person...", .Fill, .Hug, ph_st)
+                shortcut_chip(mut v, "kbd", "⌘K", pal)
+            }
+            v.on_click(Msg.TogglePalette)
+        }
+
+        // Scrollable IM channel & DM directory
+        v.scroll("side_scroll", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+            let list_st = v.style(ui.Style { pad: ui.Insets { left: 8.0, top: 4.0, right: 8.0, bottom: 16.0, specified: true } })
+            v.col("side_list", ui.Box { style: list_st, w: .Fill, h: .Hug, gap: 2.0 }) { mut v =>
+                draw_channel_sidebar_items(s, pal, mut v)
+            }
+        }
+    }
+}
+
+priv fn draw_section_label(mut v: ui.View<Msg>, key: str, label: str, pal: Palette) {
+    let st = v.style(ui.Style {
+        pad: ui.Insets { left: 8.0, top: 10.0, right: 8.0, bottom: 4.0, specified: true }
+    })
+    v.row(key, ui.Box { style: st, w: .Fill, h: .Hug, align: .Center }) { mut v =>
+        let t_st = v.style(ui.Style { font: font_bold(10.0), color: .Some(pal.text_muted) })
+        v.text("sec", label, t_st)
+    }
+}
+
+priv fn draw_channel_sidebar_items(s: AppState, pal: Palette, mut v: ui.View<Msg>) {
+    draw_section_label(mut v, "sec_starred", "STARRED", pal)
+    for i in 0..s.channels.len() {
+        if s.channels[i].section == "STARRED" {
+            draw_channel_row(mut v, s, s.channels[i], i, pal)
+        }
+    }
+    draw_section_label(mut v, "sec_channels", "CHANNELS", pal)
+    for i in 0..s.channels.len() {
+        if s.channels[i].section == "CHANNELS" {
+            draw_channel_row(mut v, s, s.channels[i], i, pal)
+        }
+    }
+    draw_section_label(mut v, "sec_dms", "DIRECT MESSAGES", pal)
+    for i in 0..s.channels.len() {
+        if s.channels[i].section == "DIRECT MESSAGES" {
+            draw_channel_row(mut v, s, s.channels[i], i, pal)
+        }
+    }
+}
+
+priv fn draw_channel_row(mut v: ui.View<Msg>, s: AppState, ch: bloom.core.Channel, ix: u64, pal: Palette) {
+    let selected = s.active_tab == .Chat && s.selected_channel_id == ch.id
+    let has_unread = ch.unread_count > 0 && !selected
+    let bg = if selected { pal.bg_selected } else { ui.Color.clear() }
+    let fg = if selected || has_unread { pal.text_primary } else { pal.text_secondary }
+    let row_st = v.style(ui.Style {
+        bg: .Some(bg)
+        hover_bg: .Some(if selected { pal.bg_selected } else { pal.bg_hover })
+        radius: 7.0
+        pad: ui.Insets.xy(8.0, 5.5)
+    })
+    let ch_id = ch.id.clone()
+    v.row("ch_$ix", ui.Box { style: row_st, w: .Fill, h: .Fixed { pt: 31.0 }, align: .Center, gap: 8.0 }) { mut v =>
+        match ch.kind {
+            .Direct | .GroupDirect => {
+                match s.find_user(ch.peer_user_id) {
+                    .Some(peer) => user_avatar(mut v, "dm_av", peer.avatar_initials, peer.avatar_color, 19.0, .Some(peer.presence), pal.bg_sidebar, pal)
+                    .None => draw_icon(mut v, "dm_ic", .Messages, 13.0, pal.text_muted)
+                }
+            }
+            .Private => draw_icon(mut v, "lock_ic", .Lock, 13.0, if selected { pal.accent } else { pal.text_muted })
+            .Public => draw_icon(mut v, "hash_ic", .Hash, 13.0, if selected { pal.accent } else { pal.text_muted })
+        }
+        let name_font = if selected || has_unread { font_medium(12.5) } else { font_regular(12.5) }
+        let name_st = v.style(ui.Style { font: name_font, color: .Some(fg) })
+        v.text_box("nm", ch.name, .Fill, .Hug, name_st)
+        if has_unread {
+            unread_pill(mut v, "unr", ch.unread_count, ch.mention_count > 0, pal)
+        }
+    }
+    v.on_click(Msg.SelectChannel { channel_id: ch_id })
+}

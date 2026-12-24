@@ -1,0 +1,259 @@
+namespace bloom.sync
+
+/// Result summary returned by a single push + pull HTTP reconciliation cycle.
+@derive(Copy, Eq, Show)
+pub struct SyncCycleReport {
+    pub pushed_acks: u64,
+    pub pulled_events: u64,
+    pub head_seq: i64,
+    pub pending_remaining: i64,
+}
+
+/// Recommended `http.ClientFetchConfig` for local-first desktop sync against HTTP/LAN servers.
+pub fn local_http_fetch_config() -> http.ClientFetchConfig {
+    http.ClientFetchConfig {
+        allow_http: true
+        allow_private_ips: true
+    }
+}
+
+/// Requests a workspace authentication session over `POST /api/v1/auth/session`.
+pub fn create_session_http(
+    base_url: str,
+    req: bloom.protocol.AuthSessionRequest,
+) -> bloom.protocol.AuthSessionResponse needs { http.Client } fails { SyncError } {
+    let url = join_url(base_url, bloom.protocol.ROUTE_AUTH_SESSION)
+    let body_json = std.json.encode(req)
+    let http_req = build_json_post(url, "", body_json)?
+    let resp_text = execute_json_request(move http_req)?
+    decode_json<bloom.protocol.AuthSessionResponse>(resp_text)?
+}
+
+/// Fetches the initial workspace snapshot over `GET /api/v1/workspaces/{workspace_id}/bootstrap`.
+pub fn fetch_bootstrap_http(
+    base_url: str,
+    token: str,
+    workspace_id: str,
+) -> bloom.protocol.WorkspaceBootstrapResponse needs { http.Client } fails { SyncError } {
+    let path = replace_workspace_param(bloom.protocol.ROUTE_BOOTSTRAP, workspace_id)
+    let url = join_url(base_url, path)
+    let http_req = build_json_get(url, token)?
+    let resp_text = execute_json_request(move http_req)?
+    decode_json<bloom.protocol.WorkspaceBootstrapResponse>(resp_text)?
+}
+
+/// Pushes a batch of idempotent local outbox mutations over `POST /api/v1/sync/push`.
+pub fn push_outbox_http(
+    base_url: str,
+    token: str,
+    req: bloom.protocol.SyncPushRequest,
+) -> bloom.protocol.SyncPushResponse needs { http.Client } fails { SyncError } {
+    let url = join_url(base_url, bloom.protocol.ROUTE_SYNC_PUSH)
+    let body_json = std.json.encode(req)
+    let http_req = build_json_post(url, token, body_json)?
+    let resp_text = execute_json_request(move http_req)?
+    decode_json<bloom.protocol.SyncPushResponse>(resp_text)?
+}
+
+/// Pulls incremental monotonic sync events over `GET /api/v1/sync/pull?workspace_id=...&after_seq=...&limit=...`.
+pub fn pull_events_http(
+    base_url: str,
+    token: str,
+    workspace_id: str,
+    after_seq: i64,
+    limit: i64 = 100,
+) -> bloom.protocol.SyncPullResponse needs { http.Client } fails { SyncError } {
+    let effective_limit: i64 = if limit <= 0 { 100 } else { limit }
+    let encoded_ws = encode_uri_component(workspace_id)
+    let query_path = "${bloom.protocol.ROUTE_SYNC_PULL}?workspace_id=${encoded_ws}&after_seq=${after_seq}&limit=${effective_limit}"
+    let url = join_url(base_url, query_path)
+    let http_req = build_json_get(url, token)?
+    let resp_text = execute_json_request(move http_req)?
+    decode_json<bloom.protocol.SyncPullResponse>(resp_text)?
+}
+
+/// Executes one complete push-outbox + pull-events reconciliation cycle against the HTTP server.
+pub fn sync_once_http(
+    base_url: str,
+    token: str,
+    workspace_id: str,
+    batch_limit: i64 = 100,
+) -> SyncCycleReport needs { sql.Db, std.sys.Clock, http.Client } fails { SyncError } {
+    let effective_limit: i64 = if batch_limit <= 0 { 100 } else { batch_limit }
+    let pending = try {
+        bloom.storage.list_pending_ops(workspace_id, effective_limit)?
+    } catch {
+        e => fail map_sql_err(e),
+    }
+    let pushed_acks: u64 = 0u64
+    if !pending.is_empty() {
+        let push_resp = push_outbox_http(
+            base_url,
+            token,
+            bloom.protocol.SyncPushRequest {
+                workspace_id: workspace_id.clone()
+                ops: pending
+            },
+        )?
+        pushed_acks = push_resp.acks.len()
+        let _ = apply_push_acks(workspace_id, push_resp)?
+    }
+
+    let cursor_before = try {
+        bloom.storage.get_local_cursor(workspace_id)?
+    } catch {
+        e => fail map_sql_err(e),
+    }
+    let pull_resp = pull_events_http(base_url, token, workspace_id, cursor_before, effective_limit)?
+    let pulled_events = pull_resp.events.len()
+    let head_seq = apply_remote_events(workspace_id, pull_resp.events, pull_resp.head_seq)?
+    let pending_remaining = try {
+        bloom.storage.pending_op_count(workspace_id)?
+    } catch {
+        e => fail map_sql_err(e),
+    }
+
+    SyncCycleReport {
+        pushed_acks
+        pulled_events
+        head_seq
+        pending_remaining
+    }
+}
+
+priv fn build_json_get(url: str, token: str) -> http.ClientRequest fails { SyncError } {
+    let r0 = http.ClientRequest.get(url)
+    let r1 = try {
+        r0.with_header("Accept", "application/json")?
+    } catch {
+        e => fail SyncError.InvalidRequest { message: std.text.show(e) },
+    }
+    if token.is_empty() {
+        return r1
+    }
+    try {
+        r1.with_bearer(token)?
+    } catch {
+        e => fail SyncError.InvalidRequest { message: std.text.show(e) },
+    }
+}
+
+priv fn build_json_post(url: str, token: str, body_json: str) -> http.ClientRequest fails { SyncError } {
+    let r0 = http.ClientRequest.post(url).with_json_body(body_json)
+    let r1 = try {
+        r0.with_header("Accept", "application/json")?
+    } catch {
+        e => fail SyncError.InvalidRequest { message: std.text.show(e) },
+    }
+    if token.is_empty() {
+        return r1
+    }
+    try {
+        r1.with_bearer(token)?
+    } catch {
+        e => fail SyncError.InvalidRequest { message: std.text.show(e) },
+    }
+}
+
+priv fn execute_json_request(move req: http.ClientRequest) -> str needs { http.Client } fails { SyncError } {
+    let resp = try {
+        http.Client.execute(req)?
+    } catch {
+        e => fail SyncError.Transport { message: e.describe() },
+    }
+    let body = try {
+        resp.text()?
+    } catch {
+        e => fail SyncError.Transport { message: e.describe() },
+    }
+    if !resp.is_ok() {
+        let detail = try {
+            let api_err = std.json.decode<bloom.protocol.ApiErrorBody>(body)?
+            "${api_err.code}: ${api_err.message}"
+        } catch {
+            std.json.Bad { .. } => if body.trim().is_empty() { "request failed" } else { body.trim() },
+        }
+        fail SyncError.HttpStatus { status: resp.status, message: detail }
+    }
+    body
+}
+
+priv fn decode_json<T: std.Json>(raw: str) -> T fails { SyncError } {
+    try {
+        std.json.decode<T>(raw)?
+    } catch {
+        e => fail map_json_err(e),
+    }
+}
+
+priv fn join_url(base_url: str, path: str) -> str {
+    let end = base_url.len()
+    while end > 0u64 && base_url.byte(end - 1u64) == '/' {
+        end -= 1u64
+    }
+    let prefix = base_url[0u64..end]
+    if path.len() > 0u64 && path.byte(0u64) == '/' {
+        "${prefix}${path}"
+    } else {
+        "${prefix}/${path}"
+    }
+}
+
+priv fn replace_workspace_param(template: str, workspace_id: str) -> str {
+    let placeholder = "{workspace_id}"
+    let encoded = encode_uri_component(workspace_id)
+    try {
+        let pos = template.find(placeholder)?
+        let before = template[0u64..pos]
+        let after = template[(pos + placeholder.len())..template.len()]
+        "${before}${encoded}${after}"
+    } catch {
+        std.NotFound {} => template.clone(),
+    }
+}
+
+priv fn is_uri_unreserved(b: u8) -> bool {
+    (b >= 'a' && b <= 'z')
+        || (b >= 'A' && b <= 'Z')
+        || (b >= '0' && b <= '9')
+        || b == '-'
+        || b == '_'
+        || b == '.'
+        || b == '~'
+}
+
+priv fn hex_upper_char(nibble: u8) -> str {
+    match nibble & 0x0Fu8 {
+        0u8 => "0"
+        1u8 => "1"
+        2u8 => "2"
+        3u8 => "3"
+        4u8 => "4"
+        5u8 => "5"
+        6u8 => "6"
+        7u8 => "7"
+        8u8 => "8"
+        9u8 => "9"
+        10u8 => "A"
+        11u8 => "B"
+        12u8 => "C"
+        13u8 => "D"
+        14u8 => "E"
+        _ => "F"
+    }
+}
+
+priv fn encode_uri_component(s: str) -> str {
+    let out = ""
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        if is_uri_unreserved(b) {
+            out.push(s[i..(i + 1u64)])
+        } else {
+            out.push("%")
+            out.push(hex_upper_char(b >> 4u8))
+            out.push(hex_upper_char(b & 0x0Fu8))
+        }
+    }
+    out
+}

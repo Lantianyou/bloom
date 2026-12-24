@@ -1,0 +1,155 @@
+namespace bloom.storage
+
+test "server migrations apply cleanly on sqlite memory" {
+    provide { std.sys.Clock.Live, sql.sqlite.Memory } {
+        let applied = init_server_schema()?
+        assert applied == 1
+    }
+}
+
+test "local migrations including FTS5 apply cleanly" {
+    provide { std.sys.Clock.Live, sql.sqlite.Memory } {
+        let applied = init_local_schema()?
+        assert applied == 2
+        index_message_fts("m_1", "ch_eng", "PostgreSQL and SQLite share one sql.Db repository layer")?
+        let hits = search_messages_fts("PostgreSQL", 10)?
+        assert hits.len() == 1 && hits[0].message_id == "m_1"
+    }
+}
+
+test "workspaces, users, channels, messages, threads, reactions, and read cursors round-trip" {
+    provide { std.sys.Clock.Live, sql.sqlite.Memory } {
+        let _ = init_local_schema()?
+
+        upsert_workspace(bloom.core.Workspace {
+            id: "ws_1"
+            slug: "bloom"
+            name: "Bloom Labs"
+            icon_text: "B"
+            created_at_ms: 1798000000000
+        })?
+        let ws = get_workspace("ws_1")?
+        assert ws is .Some(_)
+
+        upsert_user(bloom.core.User {
+            id: "u_mei"
+            workspace_id: "ws_1"
+            handle: "mei"
+            display_name: "林梅"
+            title: "Staff Systems Engineer"
+            avatar_initials: "林"
+            avatar_color: 0x6374ffu32
+            presence: .Online
+            status_text: "Shipping Blood native UI"
+        })?
+        assert list_users("ws_1")?.len() == 1
+
+        upsert_channel(bloom.core.Channel {
+            id: "ch_eng"
+            workspace_id: "ws_1"
+            section: "Engineering"
+            name: "core-architecture"
+            topic: "Blood runtime & sync"
+            kind: .Public
+            unread_count: 0
+            mention_count: 0
+            member_count: 14
+            is_starred: true
+            is_muted: false
+            last_seq: 0
+            peer_user_id: ""
+        })?
+
+        upsert_message(bloom.core.Message {
+            id: "m_1"
+            workspace_id: "ws_1"
+            channel_id: "ch_eng"
+            sender_id: "u_mei"
+            thread_root_id: ""
+            kind: .Text
+            body: "PostgreSQL and SQLite share one sql.Db repository layer"
+            code_snippet: ""
+            attachment_name: ""
+            attachment_meta: ""
+            created_at_ms: 1798077900000
+            edited_at_ms: 0
+            is_deleted: false
+            is_pinned: true
+            seq: 1
+            client_op_id: "op_1"
+            reply_count: 0
+            reactions: []
+        })?
+        upsert_message(bloom.core.Message {
+            id: "m_2"
+            workspace_id: "ws_1"
+            channel_id: "ch_eng"
+            sender_id: "u_mei"
+            thread_root_id: "m_1"
+            kind: .Text
+            body: "Verified FTS5 offline search"
+            code_snippet: ""
+            attachment_name: ""
+            attachment_meta: ""
+            created_at_ms: 1798077960000
+            edited_at_ms: 0
+            is_deleted: false
+            is_pinned: false
+            seq: 2
+            client_op_id: "op_2"
+            reply_count: 0
+            reactions: []
+        })?
+        set_reaction("m_1", "u_mei", "🚀", true, 3)?
+
+        let msgs = list_channel_messages("ch_eng", "u_mei", 50)?
+        assert msgs.len() == 2
+        assert msgs[0].reply_count == 1
+        assert msgs[0].reactions.len() == 1
+        assert msgs[0].reactions[0].reacted_by_me
+
+        let chs_before = list_channels("ws_1", "u_mei")?
+        assert chs_before[0].unread_count == 1
+        upsert_read_cursor("u_mei", "ch_eng", 2)?
+        let chs_after = list_channels("ws_1", "u_mei")?
+        assert chs_after[0].unread_count == 0
+    }
+}
+
+test "sync events, idempotency keys, and outbox round-trip" {
+    provide { std.sys.Clock.Live, sql.sqlite.Memory } {
+        let _ = init_local_schema()?
+
+        enqueue_outbox_op(bloom.core.PendingOp {
+            client_op_id: "op_local_1"
+            workspace_id: "ws_1"
+            op_kind: .SendMessage
+            channel_id: "ch_eng"
+            entity_id: "m_1"
+            payload_json: "{}"
+            created_at_ms: 1798077900000
+            attempts: 0
+        })?
+        assert pending_op_count("ws_1")? == 1
+        ack_outbox_op("op_local_1")?
+        assert pending_op_count("ws_1")? == 0
+
+        let seq = next_global_sync_seq()?
+        assert seq == 1
+        append_sync_event(bloom.core.SyncEvent {
+            seq
+            workspace_id: "ws_1"
+            op_kind: .SendMessage
+            entity_id: "m_1"
+            channel_id: "ch_eng"
+            actor_id: "u_mei"
+            client_op_id: "op_1"
+            payload_json: "{}"
+            created_at_ms: 1798077900000
+        })?
+        record_idempotency("ws_1", "op_1", seq, "m_1")?
+        assert head_sync_seq("ws_1")? == 1
+        assert list_sync_events_after("ws_1", 0, 50)?.len() == 1
+        assert lookup_idempotency("ws_1", "op_1")? is .Some(_)
+    }
+}

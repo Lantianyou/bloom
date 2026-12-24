@@ -1,0 +1,211 @@
+namespace bloom.sync
+
+@derive(sql.Row)
+priv struct MsgWorkspaceCheckRow {
+    workspace_id: str,
+    is_deleted: i64,
+}
+
+/// Runs local offline search across messages (SQLite FTS5 for ASCII/word queries with seamless
+/// fallback to LIKE substring matching for CJK or punctuation queries), docs, and tasks.
+pub fn search_local(
+    workspace_id: str,
+    query: str,
+    limit: i64 = 25,
+) -> Vec<bloom.protocol.SearchHit> needs { sql.Db } fails { SyncError } {
+    let trimmed = query.trim()
+    if trimmed.is_empty() {
+        return []
+    }
+    let effective_limit: i64 = if limit <= 0 { 25 } else { limit }
+    let max_hits: u64 = effective_limit.to_u64()
+
+    let channels = try {
+        bloom.storage.list_channels(workspace_id, "")?
+    } catch {
+        e => fail map_sql_err(e),
+    }
+    let ch_names: Map<str, str> = Map.new()
+    for ch in channels {
+        ch_names.insert(ch.id.clone(), ch.name.clone())
+    }
+
+    let hits: Vec<bloom.protocol.SearchHit> = []
+    let seen_msgs: Map<str, bool> = Map.new()
+
+    // 1. Messages: try FTS5 first for clean ASCII word queries.
+    if is_ascii_fts_query(trimmed) {
+        let fts_query = build_fts_query(trimmed)
+        if !fts_query.is_empty() {
+            let fts_rows = try {
+                bloom.storage.search_messages_fts(fts_query, effective_limit)?
+            } catch {
+                sql.Error.Syntax { .. } | sql.Error.Decode | sql.Error.Usage | sql.Error.Internal => [],
+                e => fail map_sql_err(e),
+            }
+            for row in fts_rows {
+                if hits.len() >= max_hits { break }
+                if seen_msgs.get_cloned(row.message_id) ?? false { continue }
+                let belongs = try {
+                    message_belongs_to_workspace(row.message_id, workspace_id)?
+                } catch {
+                    e => fail map_sql_err(e),
+                }
+                if !belongs { continue }
+                seen_msgs.insert(row.message_id.clone(), true)
+                hits.push(bloom.protocol.SearchHit {
+                    kind: "message"
+                    id: row.message_id.clone()
+                    channel_id: row.channel_id.clone()
+                    title: channel_title(ch_names, row.channel_id)
+                    snippet: make_snippet(row.body, 140u64)
+                })
+            }
+        }
+    }
+
+    // 2. Seamless fallback to LIKE for CJK, punctuation, or partial substring queries.
+    if hits.is_empty() {
+        let like_rows = try {
+            bloom.storage.search_messages_like(workspace_id, trimmed, effective_limit)?
+        } catch {
+            e => fail map_sql_err(e),
+        }
+        for m in like_rows {
+            if hits.len() >= max_hits { break }
+            if seen_msgs.get_cloned(m.id) ?? false { continue }
+            seen_msgs.insert(m.id.clone(), true)
+            hits.push(bloom.protocol.SearchHit {
+                kind: "message"
+                id: m.id.clone()
+                channel_id: m.channel_id.clone()
+                title: channel_title(ch_names, m.channel_id)
+                snippet: make_snippet(m.body, 140u64)
+            })
+        }
+    }
+
+    // 3. Channel name & topic matching (supports both English and CJK).
+    if hits.len() < max_hits {
+        for ch in channels {
+            if hits.len() >= max_hits { break }
+            if contains_ci(ch.name, trimmed) || contains_ci(ch.topic, trimmed) {
+                hits.push(bloom.protocol.SearchHit {
+                    kind: "channel"
+                    id: ch.id.clone()
+                    channel_id: ch.id.clone()
+                    title: "#${ch.name}"
+                    snippet: make_snippet(ch.topic, 140u64)
+                })
+            }
+        }
+    }
+
+    hits
+}
+
+priv fn message_belongs_to_workspace(message_id: str, workspace_id: str) -> bool needs { sql.Db } fails { sql.Error } {
+    let row = sql"SELECT workspace_id, is_deleted FROM messages WHERE id = $message_id"
+        .query_opt<MsgWorkspaceCheckRow>()?
+    match row {
+        .Some(r) => r.workspace_id == workspace_id && r.is_deleted == 0
+        .None => false
+    }
+}
+
+priv fn channel_title(ch_names: Map<str, str>, channel_id: str) -> str {
+    match ch_names.get_view(channel_id) {
+        .Some(name) => "#$name"
+        .None => channel_id.clone()
+    }
+}
+
+/// Returns true iff `q` consists exclusively of ASCII word bytes and whitespace (safe for FTS5 MATCH).
+priv fn is_ascii_fts_query(q: str) -> bool {
+    let n = q.len()
+    if n == 0u64 { return false }
+    let has_alnum = false
+    for i in 0u64..n {
+        let b = q.byte(i)
+        if (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_' {
+            has_alnum = true
+        } else if b == ' ' || b == '\t' {
+            ()
+        } else {
+            return false
+        }
+    }
+    has_alnum
+}
+
+/// Joins whitespace-separated ASCII tokens into a safe FTS5 MATCH expression (avoiding bare operators).
+priv fn build_fts_query(q: str) -> str {
+    let out = ""
+    let n = q.len()
+    let i: u64 = 0u64
+    while i < n {
+        while i < n && (q.byte(i) == ' ' || q.byte(i) == '\t') {
+            i += 1u64
+        }
+        let start = i
+        while i < n && q.byte(i) != ' ' && q.byte(i) != '\t' {
+            i += 1u64
+        }
+        if i > start {
+            let tok = q[start..i]
+            if !out.is_empty() {
+                out.push(" ")
+            }
+            // Quote tokens that match FTS5 boolean operator keywords.
+            if tok == "AND" || tok == "OR" || tok == "NOT" || tok == "NEAR" {
+                out.push("\"")
+                out.push(tok)
+                out.push("\"")
+            } else {
+                out.push(tok)
+            }
+        }
+    }
+    out
+}
+
+priv fn ascii_lower_byte(b: u8) -> u8 {
+    if b >= 'A' && b <= 'Z' { b + 32u8 } else { b }
+}
+
+/// UTF-8 safe substring search: case-insensitive for ASCII letters, exact byte-match for CJK/UTF-8.
+priv fn contains_ci(haystack: str, needle: str) -> bool {
+    let nlen = needle.len()
+    let hlen = haystack.len()
+    if nlen == 0u64 { return true }
+    if nlen > hlen { return false }
+    let limit = hlen - nlen
+    for i in 0u64..=limit {
+        let matched = for j in 0u64..nlen {
+            if ascii_lower_byte(haystack.byte(i + j)) != ascii_lower_byte(needle.byte(j)) {
+                break false
+            }
+        } else {
+            true
+        }
+        if matched {
+            return true
+        }
+    }
+    false
+}
+
+/// Truncates `text` to at most `max_bytes` on a valid UTF-8 code-point boundary.
+priv fn make_snippet(text: str, max_bytes: u64) -> str {
+    let trimmed = text.trim()
+    if trimmed.len() <= max_bytes {
+        return trimmed
+    }
+    let cut = max_bytes
+    while cut > 0u64 && (trimmed.byte(cut) & 0xC0u8) == 0x80u8 {
+        cut -= 1u64
+    }
+    let out = trimmed[0u64..cut].clone()
+    out.push("...")
+    out
+}

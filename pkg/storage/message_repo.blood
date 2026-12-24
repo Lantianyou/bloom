@@ -1,0 +1,195 @@
+namespace bloom.storage
+
+@derive(sql.Row)
+priv struct MessageRow {
+    id: str,
+    workspace_id: str,
+    channel_id: str,
+    sender_id: str,
+    thread_root_id: str,
+    kind: str,
+    body: str,
+    code_snippet: str,
+    attachment_name: str,
+    attachment_meta: str,
+    created_at_ms: i64,
+    edited_at_ms: i64,
+    is_deleted: i64,
+    is_pinned: i64,
+    seq: i64,
+    client_op_id: str,
+}
+
+@derive(sql.Row)
+priv struct ReactionRow {
+    message_id: str,
+    user_id: str,
+    emoji: str,
+}
+
+@derive(sql.Row)
+priv struct ThreadCountRow {
+    thread_root_id: str,
+    cnt: i64,
+}
+
+pub fn upsert_message(m: bloom.core.Message) needs { sql.Db } fails { sql.Error } {
+    let kind = m.kind.as_code()
+    let deleted: i64 = if m.is_deleted { 1 } else { 0 }
+    let pinned: i64 = if m.is_pinned { 1 } else { 0 }
+    let _ = sql"""
+INSERT INTO messages(
+    id, workspace_id, channel_id, sender_id, thread_root_id, kind, body,
+    code_snippet, attachment_name, attachment_meta, created_at_ms, edited_at_ms,
+    is_deleted, is_pinned, seq, client_op_id
+) VALUES (
+    ${m.id}, ${m.workspace_id}, ${m.channel_id}, ${m.sender_id}, ${m.thread_root_id}, $kind, ${m.body},
+    ${m.code_snippet}, ${m.attachment_name}, ${m.attachment_meta}, ${m.created_at_ms}, ${m.edited_at_ms},
+    $deleted, $pinned, ${m.seq}, ${m.client_op_id}
+)
+ON CONFLICT(id) DO UPDATE SET
+    body = EXCLUDED.body,
+    edited_at_ms = EXCLUDED.edited_at_ms,
+    is_deleted = EXCLUDED.is_deleted,
+    is_pinned = EXCLUDED.is_pinned,
+    seq = CASE WHEN EXCLUDED.seq > messages.seq THEN EXCLUDED.seq ELSE messages.seq END
+""".exec()?
+    if m.seq > 0 {
+        bump_channel_last_seq(m.channel_id, m.seq)?
+    }
+}
+
+pub fn edit_message(message_id: str, body: str, edited_at_ms: i64, seq: i64) -> i64 needs { sql.Db } fails { sql.Error } {
+    sql"""
+UPDATE messages SET body = $body, edited_at_ms = $edited_at_ms, seq = CASE WHEN $seq > seq THEN $seq ELSE seq END
+WHERE id = $message_id
+""".exec()?
+}
+
+pub fn soft_delete_message(message_id: str, seq: i64) -> i64 needs { sql.Db } fails { sql.Error } {
+    sql"""
+UPDATE messages SET is_deleted = 1, body = '', seq = CASE WHEN $seq > seq THEN $seq ELSE seq END
+WHERE id = $message_id
+""".exec()?
+}
+
+pub fn set_reaction(message_id: str, user_id: str, emoji: str, active: bool, seq: i64) needs { sql.Db } fails { sql.Error } {
+    if active {
+        let _ = sql"""
+INSERT INTO message_reactions(message_id, user_id, emoji, updated_seq)
+VALUES($message_id, $user_id, $emoji, $seq)
+ON CONFLICT(message_id, user_id, emoji) DO UPDATE SET
+    updated_seq = CASE WHEN EXCLUDED.updated_seq > message_reactions.updated_seq THEN EXCLUDED.updated_seq ELSE message_reactions.updated_seq END
+""".exec()?
+    } else {
+        let _ = sql"""
+DELETE FROM message_reactions WHERE message_id = $message_id AND user_id = $user_id AND emoji = $emoji
+""".exec()?
+    }
+}
+
+pub fn list_workspace_messages(workspace_id: str, current_user_id: str) -> Vec<bloom.core.Message> needs { sql.Db } fails { sql.Error } {
+    let rows = sql"""
+SELECT id, workspace_id, channel_id, sender_id, thread_root_id, kind, body,
+       code_snippet, attachment_name, attachment_meta, created_at_ms, edited_at_ms,
+       is_deleted, is_pinned, seq, client_op_id
+FROM messages
+WHERE workspace_id = $workspace_id AND is_deleted = 0
+ORDER BY created_at_ms ASC, seq ASC, id ASC
+""".query_as<MessageRow>()?
+    hydrate_messages(rows, current_user_id)?
+}
+
+pub fn list_channel_messages(channel_id: str, current_user_id: str, limit: i64) -> Vec<bloom.core.Message> needs { sql.Db } fails { sql.Error } {
+    let rows = sql"""
+SELECT id, workspace_id, channel_id, sender_id, thread_root_id, kind, body,
+       code_snippet, attachment_name, attachment_meta, created_at_ms, edited_at_ms,
+       is_deleted, is_pinned, seq, client_op_id
+FROM messages
+WHERE channel_id = $channel_id AND is_deleted = 0
+ORDER BY created_at_ms ASC, seq ASC, id ASC
+LIMIT $limit
+""".query_as<MessageRow>()?
+    hydrate_messages(rows, current_user_id)?
+}
+
+pub fn search_messages_like(workspace_id: str, query_text: str, limit: i64) -> Vec<bloom.core.Message> needs { sql.Db } fails { sql.Error } {
+    let pat = "%$query_text%"
+    let rows = sql"""
+SELECT id, workspace_id, channel_id, sender_id, thread_root_id, kind, body,
+       code_snippet, attachment_name, attachment_meta, created_at_ms, edited_at_ms,
+       is_deleted, is_pinned, seq, client_op_id
+FROM messages
+WHERE workspace_id = $workspace_id AND is_deleted = 0 AND body LIKE $pat
+ORDER BY created_at_ms DESC
+LIMIT $limit
+""".query_as<MessageRow>()?
+    hydrate_messages(rows, "")?
+}
+
+priv fn hydrate_messages(rows: Vec<MessageRow>, current_user_id: str) -> Vec<bloom.core.Message> needs { sql.Db } fails { sql.Error } {
+    if rows.is_empty() {
+        return []
+    }
+    let rx_rows = sql"SELECT message_id, user_id, emoji FROM message_reactions ORDER BY message_id ASC, emoji ASC"
+        .query_as<ReactionRow>()?
+    let tc_rows = sql"SELECT thread_root_id, count(*) AS cnt FROM messages WHERE thread_root_id != '' AND is_deleted = 0 GROUP BY thread_root_id"
+        .query_as<ThreadCountRow>()?
+    let reply_counts: Map<str, i64> = Map.new()
+    for tc in tc_rows {
+        reply_counts.insert(tc.thread_root_id.clone(), tc.cnt)
+    }
+
+    let out: Vec<bloom.core.Message> = Vec.with_capacity(rows.len())
+    for r in rows {
+        let reactions = aggregate_reactions(rx_rows, r.id, current_user_id)
+        let rc = reply_counts.get_cloned(r.id) ?? 0
+        out.push(bloom.core.Message {
+            id: r.id.clone()
+            workspace_id: r.workspace_id.clone()
+            channel_id: r.channel_id.clone()
+            sender_id: r.sender_id.clone()
+            thread_root_id: r.thread_root_id.clone()
+            kind: bloom.core.MessageKind.from_code(r.kind)
+            body: r.body.clone()
+            code_snippet: r.code_snippet.clone()
+            attachment_name: r.attachment_name.clone()
+            attachment_meta: r.attachment_meta.clone()
+            created_at_ms: r.created_at_ms
+            edited_at_ms: r.edited_at_ms
+            is_deleted: r.is_deleted != 0
+            is_pinned: r.is_pinned != 0
+            seq: r.seq
+            client_op_id: r.client_op_id.clone()
+            reply_count: rc
+            reactions
+        })
+    }
+    out
+}
+
+priv fn aggregate_reactions(rx_rows: Vec<ReactionRow>, message_id: str, current_user_id: str) -> Vec<bloom.core.ReactionGroup> {
+    let groups: Vec<bloom.core.ReactionGroup> = []
+    for rx in rx_rows {
+        if rx.message_id != message_id { continue }
+        let matched = false
+        for i in 0..groups.len() {
+            if groups[i].emoji == rx.emoji {
+                groups[i].count += 1
+                if current_user_id != "" && rx.user_id == current_user_id {
+                    groups[i].reacted_by_me = true
+                }
+                matched = true
+                break
+            }
+        }
+        if !matched {
+            groups.push(bloom.core.ReactionGroup {
+                emoji: rx.emoji.clone()
+                count: 1
+                reacted_by_me: current_user_id != "" && rx.user_id == current_user_id
+            })
+        }
+    }
+    groups
+}

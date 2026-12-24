@@ -1,0 +1,151 @@
+namespace bloom.ui
+
+/// Explicit font face slots registered on the native window for bilingual CJK + Latin typography.
+pub const FACE_SANS_REGULAR: u8 = ui.FACE_USER
+pub const FACE_SANS_MEDIUM: u8 = ui.FACE_USER + 1u8
+pub const FACE_SANS_BOLD: u8 = ui.FACE_USER + 2u8
+pub const FACE_SANS_LIGHT: u8 = ui.FACE_USER + 3u8
+pub const FACE_MONO_CODE: u8 = ui.FACE_MONO
+
+/// Registers multi-weight bilingual (Chinese + English) font faces on `sh`.
+/// Uses `Noto Sans CJK SC` on Linux, `PingFang SC` on macOS, and `Microsoft YaHei UI` on Windows.
+pub fn register_bloom_fonts(mut sh: ui.Window) needs { ui.WindowHost } {
+    let os = std.os.target_os()
+    if os == 2u8 {
+        // macOS
+        let _ = sh.font(FACE_SANS_REGULAR, "PingFang SC", 0u8)
+        let _ = sh.font(FACE_SANS_MEDIUM, "PingFang SC", 1u8)
+        let _ = sh.font(FACE_SANS_BOLD, "PingFang SC", 3u8)
+        let _ = sh.font(FACE_SANS_LIGHT, "PingFang SC", 0u8)
+    } else if os == 1u8 {
+        // Windows
+        let _ = sh.font(FACE_SANS_REGULAR, "Microsoft YaHei UI", 0u8)
+        let _ = sh.font(FACE_SANS_MEDIUM, "Microsoft YaHei UI", 1u8)
+        let _ = sh.font(FACE_SANS_BOLD, "Microsoft YaHei UI", 3u8)
+        let _ = sh.font(FACE_SANS_LIGHT, "Microsoft YaHei UI", 0u8)
+    } else {
+        // Linux: Noto Sans CJK SC covers both Latin and Simplified Chinese with matched weight grades.
+        let ok = sh.font(FACE_SANS_REGULAR, "Noto Sans CJK SC", 0u8)
+        if !ok {
+            let _ = sh.font(FACE_SANS_REGULAR, "Noto Sans", 0u8)
+        }
+        let _ = sh.font(FACE_SANS_MEDIUM, "Noto Sans CJK SC", 1u8)
+        let _ = sh.font(FACE_SANS_BOLD, "Noto Sans CJK SC", 3u8)
+        let _ = sh.font(FACE_SANS_LIGHT, "/usr/share/fonts/noto-cjk/NotoSansCJK-Light.ttc", 0u8)
+    }
+}
+
+@inline
+pub fn font_regular(size_pt: f32) -> ui.Font {
+    ui.Font { size_pt, face: FACE_SANS_REGULAR, align: .Left, explicit_face: true }
+}
+
+@inline
+pub fn font_medium(size_pt: f32) -> ui.Font {
+    ui.Font { size_pt, face: FACE_SANS_MEDIUM, align: .Left, explicit_face: true }
+}
+
+@inline
+pub fn font_bold(size_pt: f32) -> ui.Font {
+    ui.Font { size_pt, face: FACE_SANS_BOLD, align: .Left, explicit_face: true }
+}
+
+@inline
+pub fn font_mono(size_pt: f32) -> ui.Font {
+    ui.Font { size_pt, face: FACE_MONO_CODE, align: .Left, explicit_face: true }
+}
+
+@inline
+pub fn font_centered(size_pt: f32, face: u8) -> ui.Font {
+    ui.Font { size_pt, face, align: .Center, explicit_face: true }
+}
+
+priv fn is_kinsoku_head(s: str, at: u64) -> bool {
+    if at >= s.len() { return false }
+    let b = s.byte(at)
+    if b == ',' || b == '.' || b == ';' || b == ':' || b == '!' || b == '?' || b == ')' || b == ']' {
+        return true
+    }
+    if b >= 0xe0u8 && b < 0xf0u8 && at + 3 <= s.len() && s.is_char_boundary(at + 3) {
+        let ch = s[at..(at + 3)]
+        if ch == "，" || ch == "。" || ch == "、" || ch == "；" || ch == "：" || ch == "！" || ch == "？" || ch == "）" || ch == "」" || ch == "》" || ch == "”" {
+            return true
+        }
+    }
+    false
+}
+
+/// Wraps bilingual UTF-8 text (mixing English words and CJK characters) into display lines
+/// that fit comfortably within `max_units` estimated half-width character cells.
+/// Applies CJK kinsoku head-punctuation rules so lines never start with dangling punctuation.
+pub fn wrap_bilingual_lines(text: str, max_units: u64) -> Vec<str> {
+    let lines: Vec<str> = []
+    let cap_x10 = (if max_units < 12 { 12u64 } else { max_units }) * 10u64
+    for raw_para in text.lines() {
+        let para = raw_para
+        if para.is_empty() {
+            lines.push("")
+            continue
+        }
+        let n = para.len()
+        let line_start: u64 = 0
+        let units_x10: u64 = 0
+        let last_space_after: u64 = 0
+        let i: u64 = 0
+        while i < n {
+            let b = para.byte(i)
+            let char_len: u64 = if b < 0x80u8 {
+                1u64
+            } else if b < 0xe0u8 {
+                2u64
+            } else if b < 0xf0u8 {
+                3u64
+            } else {
+                4u64
+            }
+            let next_i = if i + char_len <= n { i + char_len } else { n }
+            // Calibrated bilingual width: CJK ideographs ~1.75x Latin average advance
+            let char_units_x10: u64 = if b >= 0xe0u8 { 17u64 } else { 10u64 }
+            if units_x10 + char_units_x10 > cap_x10 && i > line_start {
+                if is_kinsoku_head(para, i) {
+                    // Keep closing/trailing punctuation attached to the current line
+                    i = next_i
+                    lines.push(para[line_start..i].trim())
+                    line_start = i
+                    while line_start < n && para.byte(line_start) == ' ' {
+                        line_start += 1
+                    }
+                    i = line_start
+                    units_x10 = 0
+                    last_space_after = 0
+                    continue
+                }
+                let use_space = b < 0x80u8
+                    && last_space_after > line_start
+                    && (i - last_space_after) < 18u64
+                let cut = if use_space { last_space_after } else { i }
+                lines.push(para[line_start..cut].trim())
+                line_start = cut
+                while line_start < n && para.byte(line_start) == ' ' {
+                    line_start += 1
+                }
+                i = line_start
+                units_x10 = 0
+                last_space_after = 0
+                continue
+            }
+            units_x10 += char_units_x10
+            if b == ' ' {
+                last_space_after = next_i
+            }
+            i = next_i
+        }
+        if line_start < n {
+            lines.push(para[line_start..n].trim())
+        }
+    }
+    if lines.is_empty() {
+        lines.push("")
+    }
+    lines
+}

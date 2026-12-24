@@ -1,0 +1,488 @@
+namespace bloom.server
+
+test "HS256 JWT issue and verify round-trip rejects expired and tampered tokens" {
+    let cfg = AuthConfig.default()
+    let now: i64 = 1_800_000_000
+    let (token, exp) = issue_session_token(cfg, "u_mei", DEMO_WORKSPACE_ID, "mei", now)?
+    assert exp == now + DEFAULT_TOKEN_TTL_S
+
+    let claims = verify_session_token(cfg, token, now + 60)?
+    assert claims.sub == "u_mei"
+    assert claims.workspace_id == DEMO_WORKSPACE_ID
+    assert claims.handle == "mei"
+
+    // Expired well past leeway fails with Unauthorized.
+    assert (try verify_session_token(cfg, token, exp + 120)) is .Err(bloom.core.DomainError.Unauthorized)
+
+    // Wrong signing secret fails with Unauthorized.
+    let other_cfg = AuthConfig { secret: "another-secret-key-at-least-32-bytes-long-999" }
+    assert (try verify_session_token(other_cfg, token, now + 10)) is .Err(bloom.core.DomainError.Unauthorized)
+
+    // Query helper decodes percent-encoded and form-encoded values cleanly.
+    assert query_param_from_str("workspace_id=ws_bloom&q=PostgreSQL+sync&token=abc.def.ghi", "token") == .Some("abc.def.ghi")
+    assert query_param_from_str("workspace_id=ws_bloom&q=PostgreSQL+sync", "q") == .Some("PostgreSQL sync")
+    assert parse_i64_strict("42") == .Some(42)
+    assert parse_i64_strict("-5") == .Some(-5)
+    assert parse_i64_strict("abc") is .None
+}
+
+priv fn run_rest_exchange_suite(state: ServerState) needs { sql.Db, std.sys.Clock, std.sys.Net } fails { http.RouteConflict, std.Malformed, std.json.Bad } {
+    provide { BloomExchange(state) } {
+        let srv = http.TestServer.new()?
+
+        // 1. GET /healthz
+        let h_res = srv.get(bloom.protocol.ROUTE_HEALTH)
+        assert h_res.status == 200u16
+        let health = h_res.json<bloom.protocol.HealthResponse>()?
+        assert health.status == "ok" && health.dialect == "sqlite"
+
+        // 2. Protected route rejects missing auth token with 401.
+        let unauth = srv.get("/api/v1/workspaces/ws_bloom/bootstrap")
+        assert unauth.status == 401u16
+
+        // 3. POST /api/v1/auth/session issues a valid HS256 JWT.
+        let auth_res = srv.post_json(
+            bloom.protocol.ROUTE_AUTH_SESSION,
+            bloom.protocol.AuthSessionRequest {
+                workspace_id: DEMO_WORKSPACE_ID,
+                user_handle: "mei",
+                display_name: "林梅",
+            },
+        )
+        assert auth_res.status == 200u16
+        let session = auth_res.json<bloom.protocol.AuthSessionResponse>()?
+        assert session.user_id == "u_mei" && session.workspace_id == DEMO_WORKSPACE_ID
+
+        // 4. GET /api/v1/workspaces/{workspace_id}/bootstrap
+        let boot_res = srv.call(
+            http.TestReq.get("/api/v1/workspaces/ws_bloom/bootstrap").bearer(session.token),
+        )
+        assert boot_res.status == 200u16
+        let boot = boot_res.json<bloom.protocol.WorkspaceBootstrapResponse>()?
+        assert boot.workspace.name == "Bloom Studio"
+        assert boot.users.len() >= 5u64
+        assert boot.channels.len() >= 5u64
+        assert boot.messages.len() >= 9u64
+        let seq_before = boot.head_seq
+
+        // 5. Subscribe a hub listener to verify broadcast on sync push.
+        let (sub_id, hub_ch) = state.hub.subscribe(DEMO_WORKSPACE_ID, "u_kenji")
+        defer {
+            state.hub.unsubscribe(sub_id)
+            hub_ch.close()
+            hub_ch.release()
+        }
+
+        // 6. POST /api/v1/sync/push applies SendMessage and deduplicates duplicate client_op_id.
+        let payload_json = std.json.encode(bloom.protocol.SendMessagePayload {
+            message_id: "msg_live_1",
+            channel_id: "ch_engineering",
+            thread_root_id: "",
+            kind: .Text,
+            body: "Hello from idempotent sync push · 幂等推送验证",
+            code_snippet: "",
+            attachment_name: "",
+            attachment_meta: "",
+        })
+        let op = bloom.core.PendingOp {
+            client_op_id: "client_op_unique_1",
+            workspace_id: DEMO_WORKSPACE_ID,
+            op_kind: .SendMessage,
+            channel_id: "ch_engineering",
+            entity_id: "msg_live_1",
+            payload_json,
+            created_at_ms: wall_now_ms(),
+            attempts: 0,
+        }
+        let push_req = bloom.protocol.SyncPushRequest {
+            workspace_id: DEMO_WORKSPACE_ID,
+            ops: [op.clone()],
+        }
+        let push1 = srv.call(
+            http.TestReq.post(bloom.protocol.ROUTE_SYNC_PUSH)
+                .bearer(session.token)
+                .json(push_req.clone()),
+        )
+        assert push1.status == 200u16
+        let p1_body = push1.json<bloom.protocol.SyncPushResponse>()?
+        assert p1_body.acks.len() == 1u64
+        assert !p1_body.acks[0u64].deduplicated
+        assert p1_body.acks[0u64].seq > seq_before
+        assert p1_body.acks[0u64].entity_id == "msg_live_1"
+        let first_seq = p1_body.acks[0u64].seq
+
+        // RealtimeHub received exactly one ServerFrame.Event broadcast.
+        let pushed_frame = hub_ch.try_recv()
+        assert pushed_frame is .Ok(bloom.protocol.ServerFrame.Event { .. })
+
+        // Re-pushing the exact same client_op_id returns deduplicated: true with the same seq.
+        let push2 = srv.call(
+            http.TestReq.post(bloom.protocol.ROUTE_SYNC_PUSH)
+                .bearer(session.token)
+                .json(push_req),
+        )
+        assert push2.status == 200u16
+        let p2_body = push2.json<bloom.protocol.SyncPushResponse>()?
+        assert p2_body.acks.len() == 1u64
+        assert p2_body.acks[0u64].deduplicated
+        assert p2_body.acks[0u64].seq == first_seq
+        // Duplicate push must NOT broadcast again.
+        assert hub_ch.try_recv() is .Err(std.sync.TryRecvError.Empty)
+
+        // 7. GET /api/v1/channels/{channel_id}/messages
+        let msgs_res = srv.call(
+            http.TestReq.get("/api/v1/channels/ch_engineering/messages?limit=50").bearer(session.token),
+        )
+        assert msgs_res.status == 200u16
+        let ch_msgs = msgs_res.json<Vec<bloom.core.Message>>()?
+        let found_new = false
+        for m in ch_msgs {
+            if m.id == "msg_live_1" { found_new = true }
+        }
+        assert found_new
+
+        // 8. GET /api/v1/sync/pull returns events strictly after seq_before.
+        let pull_res = srv.call(
+            http.TestReq.get("/api/v1/sync/pull?workspace_id=ws_bloom&after_seq=$seq_before&limit=10")
+                .bearer(session.token),
+        )
+        assert pull_res.status == 200u16
+        let pulled = pull_res.json<bloom.protocol.SyncPullResponse>()?
+        assert pulled.events.len() == 1u64
+        assert pulled.events[0u64].seq == first_seq
+        assert !pulled.has_more
+
+        // 9. GET /api/v1/search finds both newly pushed messages and docs/tasks.
+        let search_res = srv.call(
+            http.TestReq.get("/api/v1/search?workspace_id=ws_bloom&q=idempotent")
+                .bearer(session.token),
+        )
+        assert search_res.status == 200u16
+        let searched = search_res.json<bloom.protocol.SearchResponse>()?
+        assert searched.hits.len() >= 1u64
+    }
+}
+
+test "REST Exchange handles health, auth, bootstrap, idempotent push, incremental pull, and search" {
+    provide { std.sys.Clock.Live, std.sys.Net.Live, sql.sqlite.Memory } {
+        let _ = bloom.storage.init_server_schema()?
+        seed_demo_workspace()?
+        // Seed is idempotent on repeat calls.
+        seed_demo_workspace()?
+
+        let state = ServerState.new()
+        defer state.close()
+        run_rest_exchange_suite(state)?
+    }
+}
+
+priv layer StopOnShutdownTicker(state: ServerState, handle: http.ServerHandle): http.Ticker needs { sql.Db, std.sys.Clock, std.sys.Net } {
+    fn on_tick(_now_ms: u64) -> http.TickAction {
+        let _ = state.ws.pump(state.hub)
+        if handle.is_stopping() {
+            http.TickAction.Stop
+        } else {
+            http.TickAction.Continue
+        }
+    }
+}
+
+priv fn run_ws_loopback_client(
+    ws_url: str,
+    dl: u64,
+) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup } fails { http.WsConnError } {
+    let cfg = http.WsDialConfig {
+        allow_insecure: true,
+        allow_private_ips: true,
+        connect_timeout_ms: 5_000u64,
+    }
+    let conn: http.WsConn = http.WsConn.connect(ws_url, [], Option.None, cfg)?
+    defer conn.close(http.WsClose.normal(), 2_000u64)
+
+    // 1. Server immediately emits ServerFrame.Hello.
+    let ev0 = conn.next_event(dl)?
+    let hello_ok = match ev0 {
+        .Some(http.WsEvent.Message(http.WsMessage.Text(raw))) => {
+            match (try bloom.protocol.decode_server_frame(raw)) {
+                .Ok(bloom.protocol.ServerFrame.Hello { user_id, .. }) => user_id == "u_mei",
+                _ => false,
+            }
+        },
+        _ => false,
+    }
+    if !hello_ok { return "expected ServerFrame.Hello" }
+
+    // 2. Client sends Ping -> receives Pong.
+    conn.send_text(
+        bloom.protocol.encode_client_frame(bloom.protocol.ClientFrame.Ping { ts_ms: 12345 }),
+        dl,
+    )?
+    let ev1 = conn.next_event(dl)?
+    let pong_ok = match ev1 {
+        .Some(http.WsEvent.Message(http.WsMessage.Text(raw))) => {
+            match (try bloom.protocol.decode_server_frame(raw)) {
+                .Ok(bloom.protocol.ServerFrame.Pong { ts_ms }) => ts_ms == 12345,
+                _ => false,
+            }
+        },
+        _ => false,
+    }
+    if !pong_ok { return "expected ServerFrame.Pong" }
+
+    // 3. Client sends Typing -> receives broadcast ServerFrame.Typing.
+    conn.send_text(
+        bloom.protocol.encode_client_frame(bloom.protocol.ClientFrame.Typing {
+            channel_id: "ch_general",
+            is_typing: true,
+        }),
+        dl,
+    )?
+    let ev2 = conn.next_event(dl)?
+    let typing_ok = match ev2 {
+        .Some(http.WsEvent.Message(http.WsMessage.Text(raw))) => {
+            match (try bloom.protocol.decode_server_frame(raw)) {
+                .Ok(bloom.protocol.ServerFrame.Typing { channel_id, user_id, is_typing }) => {
+                    channel_id == "ch_general" && user_id == "u_mei" && is_typing
+                },
+                _ => false,
+            }
+        },
+        _ => false,
+    }
+    if !typing_ok { return "expected ServerFrame.Typing" }
+
+    // 4. Client sends PushOp -> receives OpAck and broadcast Event.
+    let payload = std.json.encode(bloom.protocol.SendMessagePayload {
+        message_id: "msg_ws_1",
+        channel_id: "ch_general",
+        thread_root_id: "",
+        kind: .Text,
+        body: "Live message over RFC 6455 WebSocket",
+        code_snippet: "",
+        attachment_name: "",
+        attachment_meta: "",
+    })
+    let push_frame = bloom.protocol.ClientFrame.PushOp {
+        op: bloom.core.PendingOp {
+            client_op_id: "ws_op_1",
+            workspace_id: DEMO_WORKSPACE_ID,
+            op_kind: .SendMessage,
+            channel_id: "ch_general",
+            entity_id: "msg_ws_1",
+            payload_json: payload,
+            created_at_ms: 1_800_000_000_000,
+            attempts: 0,
+        },
+    }
+    conn.send_text(bloom.protocol.encode_client_frame(push_frame), dl)?
+
+    let saw_ack = false
+    let saw_event = false
+    for _ in 0u64..2u64 {
+        match conn.next_event(dl)? {
+            .Some(http.WsEvent.Message(http.WsMessage.Text(raw))) => {
+                match (try bloom.protocol.decode_server_frame(raw)) {
+                    .Ok(bloom.protocol.ServerFrame.OpAck { client_op_id, deduplicated, .. }) => {
+                        if client_op_id == "ws_op_1" && !deduplicated { saw_ack = true }
+                    },
+                    .Ok(bloom.protocol.ServerFrame.Event { event }) => {
+                        if event.entity_id == "msg_ws_1" { saw_event = true }
+                    },
+                    _ => (),
+                }
+            },
+            _ => (),
+        }
+    }
+    if !saw_ack || !saw_event { return "expected OpAck and broadcast Event" }
+    ""
+}
+
+priv fn run_live_ws_server_until_shutdown(
+    state: ServerState,
+    move srv: http.BoundServer,
+    h_ticker: http.ServerHandle,
+) -> bool needs { sql.Db, std.sys.Clock, std.sys.Net, std.sys.Poll, http.SseHub, http.WorkerLane, http.PipeLane } {
+    provide {
+        BloomExchange(state),
+        StopOnShutdownTicker(state, h_ticker),
+    } {
+        let r: Option<()> = try srv.run()
+        r is .Some(())
+    }
+}
+
+test "Live loopback BoundServer upgrades /ws/v1 and exchanges Hello, Ping/Pong, Typing, and PushOp over WsConn" {
+    provide {
+        std.sys.Net.Live,
+        std.sys.Poll.Live,
+        std.sys.Clock.Live,
+        std.sys.Random.Live,
+        std.sys.TlsRoots.Empty,
+        http.LiteralLookup,
+        std.tasks.Tasks = std.tasks.PoolTasks,
+        http.SseHub.None,
+        http.WorkerLane.None,
+        http.PipeLane.None,
+        sql.sqlite.Memory,
+    } {
+        let _ = bloom.storage.init_server_schema()?
+        seed_demo_workspace()?
+
+        let state = ServerState.new()
+        defer state.close()
+
+        let (token, _) = issue_session_token(state.auth, "u_mei", DEMO_WORKSPACE_ID, "mei", wall_now_s())?
+        let (srv, handle): (http.BoundServer, http.ServerHandle) = http.BoundServer.bind(http.ServerConfig {
+            addr: http.LOOPBACK,
+            port: 0u16,
+            tick_ms: .Some(5u64),
+            drain_ms: 100u64,
+        })?
+        defer handle.release()
+
+        let port: u16 = srv.port()
+        let h_client: http.ServerHandle = handle.share()
+        defer h_client.release()
+        let h_ticker: http.ServerHandle = handle.share()
+        defer h_ticker.release()
+
+        let ws_url: str = "ws://127.0.0.1:${port}/ws/v1?token=${token}&workspace_id=${DEMO_WORKSPACE_ID}"
+        let dl: u64 = http.read_deadline(std.sys.Clock.now(), 5_000u64)
+
+        let (cli_err, srv_ok): (str, bool) = scope {
+            let client_task: std.tasks.Task<str, std.tasks.NoError> = fork {
+                let wait_dl: u64 = http.read_deadline(std.sys.Clock.now(), 2_000u64)
+                while !h_client.is_ready() && std.sys.Clock.now() < wait_dl {
+                    let _ = try std.tasks.sleep(std.time.millis(2))
+                }
+                let err_msg: str = try {
+                    run_ws_loopback_client(ws_url, dl)?
+                } catch {
+                    err => "ws client error: $err",
+                }
+                h_client.shutdown()
+                err_msg
+            }
+
+            let ran: bool = run_live_ws_server_until_shutdown(state, move srv, h_ticker)
+            let ce: str = match std.tasks.Task.join<str, std.tasks.NoError>(move client_task) {
+                .Ok(msg) => msg,
+                .Err { .. } => "client task failed",
+            }
+            (ce, ran)
+        }
+        assert cli_err == ""
+        assert srv_ok
+    }
+}
+
+test "All IM sync operation kinds (edit, delete, reaction, read cursor) and multi-subscriber RealtimeHub fan-out" {
+    provide { std.sys.Clock.Live, sql.sqlite.Memory } {
+        let _ = bloom.storage.init_server_schema()?
+        seed_demo_workspace()?
+
+        let hub = RealtimeHub.new()
+        defer hub.release()
+
+        let (s1, ch1) = hub.subscribe(DEMO_WORKSPACE_ID, "u_mei")
+        let (s2, ch2) = hub.subscribe(DEMO_WORKSPACE_ID, "u_kenji")
+        defer {
+            hub.unsubscribe(s1)
+            hub.unsubscribe(s2)
+            ch1.close()
+            ch1.release()
+            ch2.close()
+            ch2.release()
+        }
+        assert hub.subscriber_count(DEMO_WORKSPACE_ID) == 2u64
+
+        let now = wall_now_ms()
+        let ops: Vec<bloom.core.PendingOp> = [
+            bloom.core.PendingOp {
+                client_op_id: "op_edit_1",
+                workspace_id: DEMO_WORKSPACE_ID,
+                op_kind: .EditMessage,
+                channel_id: "ch_general",
+                entity_id: "msg_1",
+                payload_json: std.json.encode(bloom.protocol.EditMessagePayload {
+                    message_id: "msg_1",
+                    body: "Edited welcome message · 已编辑公告",
+                }),
+                created_at_ms: now,
+                attempts: 0,
+            },
+            bloom.core.PendingOp {
+                client_op_id: "op_react_1",
+                workspace_id: DEMO_WORKSPACE_ID,
+                op_kind: .ToggleReaction,
+                channel_id: "ch_general",
+                entity_id: "msg_1",
+                payload_json: std.json.encode(bloom.protocol.ToggleReactionPayload {
+                    message_id: "msg_1",
+                    emoji: "🔥",
+                    active: true,
+                }),
+                created_at_ms: now,
+                attempts: 0,
+            },
+            bloom.core.PendingOp {
+                client_op_id: "op_read_1",
+                workspace_id: DEMO_WORKSPACE_ID,
+                op_kind: .MarkChannelRead,
+                channel_id: "ch_engineering",
+                entity_id: "ch_engineering",
+                payload_json: std.json.encode(bloom.protocol.MarkReadPayload {
+                    channel_id: "ch_engineering",
+                    last_read_seq: 99,
+                }),
+                created_at_ms: now,
+                attempts: 0,
+            },
+            bloom.core.PendingOp {
+                client_op_id: "op_del_1",
+                workspace_id: DEMO_WORKSPACE_ID,
+                op_kind: .DeleteMessage,
+                channel_id: "ch_design",
+                entity_id: "msg_7",
+                payload_json: std.json.encode(bloom.protocol.DeleteMessagePayload {
+                    message_id: "msg_7",
+                }),
+                created_at_ms: now,
+                attempts: 0,
+            },
+        ]
+
+        let resp = handle_sync_push(
+            bloom.protocol.SyncPushRequest { workspace_id: DEMO_WORKSPACE_ID, ops },
+            "u_mei",
+            hub,
+        )?
+        assert resp.acks.len() == 4u64
+        for i in 1u64..resp.acks.len() {
+            assert resp.acks[i].seq > resp.acks[i - 1u64].seq
+            assert !resp.acks[i].deduplicated
+        }
+
+        // Both subscribers received all 4 broadcast Event frames.
+        let got1: u64 = 0u64
+        let got2: u64 = 0u64
+        while ch1.try_recv() is .Ok(_) { got1 += 1u64 }
+        while ch2.try_recv() is .Ok(_) { got2 += 1u64 }
+        assert got1 == 4u64 && got2 == 4u64
+
+        // Verify persisted mutations via bootstrap.
+        let boot = handle_bootstrap(DEMO_WORKSPACE_ID, "u_mei")?
+        let edited_ok = false
+        let deleted_absent = true
+        for m in boot.messages {
+            if m.id == "msg_1" && m.body == "Edited welcome message · 已编辑公告" {
+                edited_ok = true
+            }
+            if m.id == "msg_7" {
+                deleted_absent = false
+            }
+        }
+        assert edited_ok && deleted_absent
+    }
+}

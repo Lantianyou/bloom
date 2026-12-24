@@ -1,0 +1,306 @@
+namespace bloom_desktop
+
+pub const WINDOW_W: f32 = 1440.0
+pub const WINDOW_H: f32 = 900.0
+
+priv fn render_shot(s: bloom.ui.AppState, out_path: str) -> bool needs { ui.WindowHost } {
+    let sh = ui.Window.open(WINDOW_W, WINDOW_H, "Bloom", s.theme, ui.SurfaceMode.Headless {})
+    if !sh.is_open() { return false }
+    defer sh.close()
+    bloom.ui.register_bloom_fonts(mut sh)
+    let w = ui.Scene.open<bloom.ui.Msg>(2048u64, WINDOW_W, WINDOW_H)
+    w.prefer(.Instant)
+    let kind = w.step_host_with(s, mut sh, bloom.ui.draw_app)
+    if !(kind is ui.engine.FrameKind.Idle) {
+        let _ = sh.present_offscreen(mut w, kind, false)
+    }
+    sh.screenshot(out_path)
+}
+
+priv fn capture_all_screenshots(out_dir: str) -> u8 needs { ui.WindowHost, std.sys.Fs, std.sys.Stdio } {
+    let _ = try { std.sys.Fs.make_dir_all(out_dir)? } catch { std.sys.IoError { .. } => () }
+
+    // 1. Dark Mode: Messages + Thread Inspector
+    let s1 = bloom.ui.sample_workspace_state(.Dark)
+    if !render_shot(s1, "$out_dir/01-messages-dark.png") {
+        std.sys.Stdio.eprintln("failed to render 01-messages-dark.png")
+        return 2u8
+    }
+
+    // 2. Light Mode: Messages + Thread Inspector
+    let s2 = bloom.ui.sample_workspace_state(.Light)
+    if !render_shot(s2, "$out_dir/02-messages-light.png") {
+        std.sys.Stdio.eprintln("failed to render 02-messages-light.png")
+        return 2u8
+    }
+
+    // 3. Dark Mode: Active Threads Hub
+    let s3 = bloom.ui.sample_workspace_state(.Dark)
+    s3.active_tab = .Threads
+    if !render_shot(s3, "$out_dir/03-threads-dark.png") {
+        std.sys.Stdio.eprintln("failed to render 03-threads-dark.png")
+        return 2u8
+    }
+
+    // 4. Light Mode: People & Direct Messages Directory
+    let s4 = bloom.ui.sample_workspace_state(.Light)
+    s4.active_tab = .People
+    if !render_shot(s4, "$out_dir/04-people-light.png") {
+        std.sys.Stdio.eprintln("failed to render 04-people-light.png")
+        return 2u8
+    }
+
+    // 5. Dark Mode: Cmd+K Fuzzy Command Palette overlay
+    let s5 = bloom.ui.sample_workspace_state(.Dark)
+    s5.palette_open = true
+    s5.palette_query = "gateway"
+    if !render_shot(s5, "$out_dir/05-palette-dark.png") {
+        std.sys.Stdio.eprintln("failed to render 05-palette-dark.png")
+        return 2u8
+    }
+
+    std.sys.Stdio.eprintln("rendered 5 Bloom Enterprise IM GPU screenshots to $out_dir")
+    0u8
+}
+
+/// Persists UI intents optimistically into the local SQLite database (`bloom.sync`).
+priv fn flush_ui_intents_to_sqlite(mut app: bloom.ui.AppState) needs { sql.Db, std.sys.Clock } {
+    if app.pending_intents.is_empty() { return }
+    let intents = std.mem.take(mut app.pending_intents)
+    for intent in intents {
+        match intent {
+            .SendMessage { channel_id, thread_root_id, message_id: _, body } => {
+                let _ = try {
+                    let _ = bloom.sync.send_message_local(
+                        app.workspace.id,
+                        channel_id,
+                        app.current_user_id,
+                        thread_root_id,
+                        .Text,
+                        body,
+                    )?
+                } catch {
+                    _ => ()
+                }
+            }
+            .ToggleReaction { message_id, emoji, active } => {
+                let _ = try {
+                    let _ = bloom.sync.toggle_reaction_local(
+                        app.workspace.id,
+                        app.selected_channel_id,
+                        message_id,
+                        app.current_user_id,
+                        emoji,
+                        active,
+                    )?
+                } catch {
+                    _ => ()
+                }
+            }
+            .MarkChannelRead { channel_id, last_read_seq } => {
+                let _ = try {
+                    let _ = bloom.sync.mark_channel_read_local(
+                        app.workspace.id,
+                        app.current_user_id,
+                        channel_id,
+                        last_read_seq,
+                    )?
+                } catch {
+                    _ => ()
+                }
+            }
+        }
+    }
+    let pending = try { bloom.storage.pending_op_count(app.workspace.id)? } catch { _ => 0 }
+    if pending > 0 {
+        app.sync_indicator = .Syncing { pending: pending.to_u64() }
+    } else {
+        app.sync_indicator = .Synced
+    }
+}
+
+/// Runs a real end-to-end verification against a live `bloom-server`:
+/// 1. Authenticates via `POST /api/v1/auth/session` (HS256 JWT)
+/// 2. Bootstraps local SQLite (`bsqlite`) from `GET /api/v1/workspaces/ws_bloom/bootstrap`
+/// 3. Commits optimistic local-first mutations (message + reaction + task status) to local SQLite + FTS5 + outbox
+/// 4. Runs `sync_once_http` to push outbox ops to `bloom-server` (PostgreSQL 18) and pull authoritative events
+/// 5. Verifies `pending_remaining == 0`, FTS5 local search, and monotonic cursor advancement
+priv fn run_verify_e2e_inner(server_url: str) -> u8 needs { std.sys.Clock, std.sys.Stdio, sql.Db, http.Client } fails { bloom.sync.SyncError } {
+    let _ = try { bloom.storage.init_local_schema()? } catch { e => fail bloom.sync.SyncError.Storage { message: std.text.show(e) } }
+
+    let session = bloom.sync.create_session_http(
+        server_url,
+        bloom.protocol.AuthSessionRequest {
+            workspace_id: "ws_bloom"
+            user_handle: "mei"
+            display_name: "林梅 Mei Lin"
+        },
+    )?
+
+    let boot = bloom.sync.fetch_bootstrap_http(server_url, session.token, "ws_bloom")?
+    let boot_seq = bloom.sync.apply_bootstrap(boot)?
+
+    let sent = bloom.sync.send_message_local(
+        "ws_bloom",
+        "ch_arch",
+        session.user_id,
+        "",
+        .Text,
+        "E2E verified: local SQLite outbox synced to PostgreSQL 18 via Blood HTTP",
+    )?
+    let _ = bloom.sync.toggle_reaction_local("ws_bloom", "ch_arch", sent.id, session.user_id, "🚀", true)?
+
+    let hits = bloom.sync.search_local("ws_bloom", "PostgreSQL", 10)?
+    if hits.is_empty() {
+        std.sys.Stdio.eprintln("verify-e2e failed: local FTS5 search returned 0 hits")
+        return 3u8
+    }
+
+    let pending_before = try { bloom.storage.pending_op_count("ws_bloom")? } catch { e => fail bloom.sync.SyncError.Storage { message: std.text.show(e) } }
+    if pending_before != 2 {
+        std.sys.Stdio.eprintln("verify-e2e failed: expected 2 pending ops, got $pending_before")
+        return 4u8
+    }
+
+    let report = bloom.sync.sync_once_http(server_url, session.token, "ws_bloom", 100)?
+    if report.pushed_acks != 2 || report.pending_remaining != 0 || report.head_seq <= boot_seq {
+        std.sys.Stdio.eprintln("verify-e2e failed: unexpected sync report pushed=${report.pushed_acks} pending=${report.pending_remaining} head=${report.head_seq} boot=$boot_seq")
+        return 5u8
+    }
+
+    std.sys.Stdio.eprintln("ok: e2e verified (boot_seq=$boot_seq -> head_seq=${report.head_seq}, pushed=${report.pushed_acks}, pulled=${report.pulled_events}, fts_hits=${hits.len()})")
+    0u8
+}
+
+priv fn run_verify_e2e(db_path: str, server_url: str) -> u8 needs { std.sys.Host } {
+    try {
+        provide {
+            http.DnsLookup,
+            http.ClientFetch(bloom.sync.local_http_fetch_config()),
+            sql.sqlite.Open(db_path, .{}),
+        } {
+            try {
+                run_verify_e2e_inner(server_url)?
+            } catch {
+                e => {
+                    std.sys.Stdio.eprintln("verify-e2e error: ${e.message()}")
+                    1u8
+                }
+            }
+        }
+    } catch {
+        e => {
+            std.sys.Stdio.eprintln("verify-e2e open sqlite error: ${std.text.show(e)}")
+            1u8
+        }
+    }
+}
+
+priv fn on_window_msg(mut s: bloom.ui.AppState, move msg: bloom.ui.Msg, move cmds: ui.Cmds<bloom.ui.Msg>) -> ui.Cmds<bloom.ui.Msg> {
+    bloom.ui.update_state(mut s, move msg, mut cmds)
+    cmds
+}
+
+priv fn run_live_window(move initial: bloom.ui.AppState, db_path: str) -> u8 needs { std.sys.Host, ui.WindowHost } {
+    try {
+        provide { sql.sqlite.Open(db_path, .{}) } {
+            let _ = try { let _ = bloom.storage.init_local_schema()? } catch { _ => () }
+
+            let sh = ui.Window.open(WINDOW_W, WINDOW_H, "Bloom — Enterprise Collaboration", initial.theme, ui.SurfaceMode.Standard {})
+            if !sh.is_open() { return 2u8 }
+            defer sh.close()
+            let _ = sh.set_min_size(1080.0, 680.0)
+            bloom.ui.register_bloom_fonts(mut sh)
+
+            let app = move initial
+            let last_theme = app.theme
+            let w = ui.Scene.open<bloom.ui.Msg>(2048u64, WINDOW_W, WINDOW_H)
+            let ev: buf<ui.engine.HostEvent> = std.buf.filled<ui.engine.HostEvent>(32, ui.engine.HostEvent { kind: 0u32, mods: 0u32, a: 0, b: 0, t_ns: 0u64 })
+            let text = ui.OutlineText { advance: 7.5 }
+
+            let init_kind = w.step_host_with(app, mut sh, bloom.ui.draw_app)
+            if !(init_kind is ui.engine.FrameKind.Idle) {
+                let _ = sh.present(mut w, init_kind, w.wants_frame())
+            }
+
+            let open = true
+            while open {
+                open = {
+                    let into: [ui.engine.HostEvent] = std.buf.slice_mut<ui.engine.HostEvent>(mut ev, 0u64, 32u64)
+                    sh.poll_inputs_with(16u64, mut into, mut w, mut app, text, bloom.ui.draw_app, on_window_msg)
+                }
+                if open {
+                    flush_ui_intents_to_sqlite(mut app)
+                    if !(app.theme is ui.tokens.Theme.Dark && last_theme is ui.tokens.Theme.Dark)
+                        && !(app.theme is ui.tokens.Theme.Light && last_theme is ui.tokens.Theme.Light)
+                    {
+                        let _ = sh.set_theme(app.theme)
+                        last_theme = app.theme
+                    }
+                    let kind = w.step_host_with(app, mut sh, bloom.ui.draw_app)
+                    if !(kind is ui.engine.FrameKind.Idle) {
+                        let _ = sh.present(mut w, kind, w.wants_frame())
+                    }
+                }
+            }
+            0u8
+        }
+    } catch {
+        e => {
+            std.sys.Stdio.eprintln("failed to open local sqlite store: ${std.text.show(e)}")
+            2u8
+        }
+    }
+}
+
+/// Entry point for Bloom Desktop (`bloom-desktop`).
+/// - Default: opens the native GPU desktop window backed by local SQLite.
+/// - `--screenshot-dir <dir>`: renders Dark & Light GPU screenshots of all flagship views to `<dir>`.
+/// - `--db <path>`: local SQLite database path (default `bloom-local.db`).
+/// - `--server <url> --verify-e2e`: runs end-to-end local-first SQLite <-> live `bloom-server` verification.
+pub fn main() -> u8 {
+    provide { std.sys.Host, ui.WindowHost } {
+        let args = std.os.args()
+        let screenshot_dir = ""
+        let db_path = "bloom-local.db"
+        let server_url = ""
+        let verify_e2e = false
+        let start_light = false
+        let i: u64 = 0
+        while i < args.len() {
+            if args[i] == "--screenshot-dir" && i + 1 < args.len() {
+                screenshot_dir = args[i + 1].clone()
+                i += 2
+                continue
+            }
+            if args[i] == "--db" && i + 1 < args.len() {
+                db_path = args[i + 1].clone()
+                i += 2
+                continue
+            }
+            if args[i] == "--server" && i + 1 < args.len() {
+                server_url = args[i + 1].clone()
+                i += 2
+                continue
+            }
+            if args[i] == "--verify-e2e" {
+                verify_e2e = true
+            }
+            if args[i] == "--light" {
+                start_light = true
+            }
+            i += 1
+        }
+
+        if !screenshot_dir.is_empty() {
+            return capture_all_screenshots(screenshot_dir)
+        }
+        if verify_e2e && !server_url.is_empty() {
+            return run_verify_e2e(db_path, server_url)
+        }
+
+        let theme: ui.tokens.Theme = if start_light { .Light } else { .Dark }
+        let state = bloom.ui.sample_workspace_state(theme)
+        run_live_window(move state, db_path)
+    }
+}

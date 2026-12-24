@@ -1,0 +1,395 @@
+namespace bloom_server
+
+priv struct CliError {
+    msg: str,
+}
+
+priv struct CliConfig {
+    host: str = "127.0.0.1",
+    port: u16 = 8080u16,
+    sqlite_path: Option<str> = .None,
+    database_url: Option<str> = .None,
+    jwt_secret: str = bloom.server.DEFAULT_JWT_SECRET,
+    seed: bool = false,
+    verify_pg: bool = false,
+    show_help: bool = false,
+}
+
+priv fn print_usage() needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("Usage: bloom-server [OPTIONS]")
+    std.sys.Stdio.eprintln("")
+    std.sys.Stdio.eprintln("Options:")
+    std.sys.Stdio.eprintln("  --host <addr>           Bind IPv4 address (default: 127.0.0.1)")
+    std.sys.Stdio.eprintln("  --port <N>              Listen port (default: 8080)")
+    std.sys.Stdio.eprintln("  --sqlite <path>         SQLite file path or :memory: (default: :memory:)")
+    std.sys.Stdio.eprintln("  --database-url <url>    PostgreSQL connection URL (postgres://...)")
+    std.sys.Stdio.eprintln("  --jwt-secret <secret>   HS256 signing secret (>= 32 bytes)")
+    std.sys.Stdio.eprintln("  --seed                  Seed the bilingual Bloom Studio demo workspace")
+    std.sys.Stdio.eprintln("  --verify-pg             Run migrations, seed, and round-trip verify on PostgreSQL, then exit 0")
+    std.sys.Stdio.eprintln("  -h, --help              Show this help message")
+}
+
+priv fn parse_u16_strict(s: str) -> Option<u16> {
+    let .Some(v) = bloom.server.parse_i64_strict(s) else { return .None }
+    if v < 0 || v > 65_535 {
+        return .None
+    }
+    .Some(v.to_u16())
+}
+
+priv fn parse_cli(args: [str]) -> CliConfig needs { std.sys.Env } fails { CliError } {
+    let cfg = CliConfig {}
+    if std.sys.Env.var("BLOOM_JWT_SECRET") is .Some(s) {
+        if !s.is_empty() { cfg.jwt_secret = s }
+    }
+    let i: u64 = 0u64
+    while i < args.len() {
+        let arg = args[i]
+        if arg == "-h" || arg == "--help" {
+            cfg.show_help = true
+            return cfg
+        } else if arg == "--seed" {
+            cfg.seed = true
+            i += 1u64
+        } else if arg == "--verify-pg" {
+            cfg.verify_pg = true
+            i += 1u64
+        } else if arg == "--host" {
+            if i + 1u64 >= args.len() { fail CliError { msg: "missing value for --host" } }
+            cfg.host = args[i + 1u64].clone()
+            i += 2u64
+        } else if arg == "--port" {
+            if i + 1u64 >= args.len() { fail CliError { msg: "missing value for --port" } }
+            let .Some(p) = parse_u16_strict(args[i + 1u64]) else {
+                fail CliError { msg: "invalid port: ${args[i + 1u64]}" }
+            }
+            cfg.port = p
+            i += 2u64
+        } else if arg == "--sqlite" {
+            if i + 1u64 >= args.len() { fail CliError { msg: "missing value for --sqlite" } }
+            cfg.sqlite_path = .Some(args[i + 1u64].clone())
+            i += 2u64
+        } else if arg == "--database-url" {
+            if i + 1u64 >= args.len() { fail CliError { msg: "missing value for --database-url" } }
+            cfg.database_url = .Some(args[i + 1u64].clone())
+            i += 2u64
+        } else if arg == "--jwt-secret" {
+            if i + 1u64 >= args.len() { fail CliError { msg: "missing value for --jwt-secret" } }
+            cfg.jwt_secret = args[i + 1u64].clone()
+            i += 2u64
+        } else {
+            fail CliError { msg: "unknown argument: $arg" }
+        }
+    }
+    if cfg.database_url is .None && cfg.sqlite_path is .None {
+        if std.sys.Env.var("DATABASE_URL") is .Some(env_url) {
+            if !env_url.is_empty() {
+                cfg.database_url = .Some(env_url)
+            }
+        }
+    }
+    cfg
+}
+
+priv fn parse_bind_ipv4(host: str) -> u32 fails { CliError } {
+    if host == "localhost" {
+        return http.LOOPBACK
+    }
+    if host == "0.0.0.0" {
+        return http.ANY_ADDR
+    }
+    let ip: std.sys.Ipv4Addr = try {
+        std.sys.Ipv4Addr.parse(host)?
+    } catch {
+        _ => fail CliError { msg: "invalid IPv4 host address: $host" }
+    }
+    ip.bits()
+}
+
+priv fn run_pg_verification(auth: bloom.server.AuthConfig) needs { sql.Db, std.sys.Clock, std.sys.Stdio } fails { CliError } {
+    let applied: u64 = try {
+        bloom.storage.init_server_schema()?
+    } catch {
+        err => fail CliError { msg: "migration failed: $err" }
+    }
+    try {
+        bloom.server.seed_demo_workspace()?
+    } catch {
+        err => fail CliError { msg: "seed failed: $err" }
+    }
+
+    let hub = bloom.server.RealtimeHub.new()
+    defer hub.release()
+
+    let health = bloom.server.handle_health()
+    if health.dialect != "postgres" {
+        fail CliError { msg: "expected postgres dialect, got ${health.dialect}" }
+    }
+
+    let boot = try {
+        bloom.server.handle_bootstrap(bloom.server.DEMO_WORKSPACE_ID, bloom.server.DEMO_DEFAULT_USER_ID)?
+    } catch {
+        bloom.core.DomainError.Unauthorized
+            | bloom.core.DomainError.Forbidden
+            | bloom.core.DomainError.NotFound { .. }
+            | bloom.core.DomainError.InvalidInput { .. }
+            | bloom.core.DomainError.Conflict { .. }
+            | bloom.core.DomainError.Internal { .. } => fail CliError { msg: "bootstrap verification failed with domain error" },
+        err => fail CliError { msg: "bootstrap verification failed: $err" },
+    }
+    if boot.workspace.name != "Bloom Studio" || boot.channels.is_empty() || boot.messages.is_empty() {
+        fail CliError { msg: "bootstrap verification returned incomplete seeded state" }
+    }
+
+    let now_ms = bloom.server.wall_now_ms()
+    let op_id = "verify_pg_op_$now_ms"
+    let msg_id = "verify_pg_msg_$now_ms"
+    let payload_json = std.json.encode(bloom.protocol.SendMessagePayload {
+        message_id: msg_id.clone(),
+        channel_id: "ch_engineering",
+        thread_root_id: "",
+        kind: .Text,
+        body: "PostgreSQL round-trip verification OK",
+        code_snippet: "",
+        attachment_name: "",
+        attachment_meta: "",
+    })
+    let op = bloom.core.PendingOp {
+        client_op_id: op_id.clone(),
+        workspace_id: bloom.server.DEMO_WORKSPACE_ID,
+        op_kind: .SendMessage,
+        channel_id: "ch_engineering",
+        entity_id: msg_id.clone(),
+        payload_json,
+        created_at_ms: now_ms,
+        attempts: 0,
+    }
+
+    let ack1 = try {
+        bloom.server.apply_sync_op(bloom.server.DEMO_WORKSPACE_ID, bloom.server.DEMO_DEFAULT_USER_ID, op.clone(), hub)?
+    } catch {
+        bloom.core.DomainError.Unauthorized
+            | bloom.core.DomainError.Forbidden
+            | bloom.core.DomainError.NotFound { .. }
+            | bloom.core.DomainError.InvalidInput { .. }
+            | bloom.core.DomainError.Conflict { .. }
+            | bloom.core.DomainError.Internal { .. } => fail CliError { msg: "first sync push failed with domain error" },
+        err => fail CliError { msg: "first sync push failed: $err" },
+    }
+    if ack1.deduplicated {
+        fail CliError { msg: "expected first sync push not to be deduplicated" }
+    }
+
+    let ack2 = try {
+        bloom.server.apply_sync_op(bloom.server.DEMO_WORKSPACE_ID, bloom.server.DEMO_DEFAULT_USER_ID, op, hub)?
+    } catch {
+        bloom.core.DomainError.Unauthorized
+            | bloom.core.DomainError.Forbidden
+            | bloom.core.DomainError.NotFound { .. }
+            | bloom.core.DomainError.InvalidInput { .. }
+            | bloom.core.DomainError.Conflict { .. }
+            | bloom.core.DomainError.Internal { .. } => fail CliError { msg: "idempotent replay push failed with domain error" },
+        err => fail CliError { msg: "idempotent replay push failed: $err" },
+    }
+    if !ack2.deduplicated || ack2.seq != ack1.seq {
+        fail CliError { msg: "idempotent replay did not preserve seq" }
+    }
+
+    let pulled = try {
+        bloom.server.handle_sync_pull(bloom.server.DEMO_WORKSPACE_ID, ack1.seq - 1, 10)?
+    } catch {
+        err => fail CliError { msg: "sync pull verification failed: $err" }
+    }
+    if pulled.events.is_empty() || pulled.events[0u64].seq != ack1.seq {
+        fail CliError { msg: "sync pull did not return newly committed event" }
+    }
+
+    let _ = try {
+        bloom.server.handle_auth_session(auth, bloom.protocol.AuthSessionRequest {
+            workspace_id: bloom.server.DEMO_WORKSPACE_ID,
+            user_handle: bloom.server.DEMO_DEFAULT_HANDLE,
+            display_name: "林梅",
+        })?
+    } catch {
+        bloom.core.DomainError.Unauthorized
+            | bloom.core.DomainError.Forbidden
+            | bloom.core.DomainError.NotFound { .. }
+            | bloom.core.DomainError.InvalidInput { .. }
+            | bloom.core.DomainError.Conflict { .. }
+            | bloom.core.DomainError.Internal { .. } => fail CliError { msg: "auth session verification failed with domain error" },
+        err => fail CliError { msg: "auth session verification failed: $err" },
+    }
+
+    std.sys.Stdio.eprintln(
+        "bloom-server: PostgreSQL verification passed (migrations_applied=$applied, head_seq=${pulled.head_seq}, users=${boot.users.len()}, channels=${boot.channels.len()})"
+    )
+}
+
+priv fn serve_active_db(cfg: CliConfig, bind_ip: u32) needs { sql.Db, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Signals, std.sys.Stdio } fails { CliError } {
+    let applied: u64 = try {
+        bloom.storage.init_server_schema()?
+    } catch {
+        err => fail CliError { msg: "failed to apply server migrations: $err" }
+    }
+    if cfg.seed {
+        try {
+            bloom.server.seed_demo_workspace()?
+        } catch {
+            err => fail CliError { msg: "failed to seed demo workspace: $err" }
+        }
+    }
+
+    let auth = bloom.server.AuthConfig { secret: cfg.jwt_secret.clone() }
+    let state = bloom.server.ServerState.new(auth)
+    defer state.close()
+
+    let (srv, handle): (http.BoundServer, http.ServerHandle) = try {
+        http.BoundServer.bind(http.ServerConfig {
+            addr: bind_ip,
+            port: cfg.port,
+            tick_ms: .Some(10u64),
+            drain_ms: 5_000u64,
+        })?
+    } catch {
+        err => fail CliError { msg: "failed to bind ${cfg.host}:${cfg.port}: $err" }
+    }
+    defer handle.release()
+
+    let dialect_name = match sql.Db.dialect() {
+        .Postgres => "postgres",
+        .Sqlite => "sqlite",
+        _ => "other",
+    }
+    std.sys.Stdio.eprintln(
+        "bloom-server v${bloom.server.SERVER_VERSION} listening on http://${cfg.host}:${srv.port()} (ws://${cfg.host}:${srv.port()}/ws/v1, db=$dialect_name, migrations_applied=$applied)"
+    )
+
+    let watcher: std.sys.SignalWatcher = try {
+        std.sys.Signals.open([std.sys.Signal.Int, std.sys.Signal.Term])?
+    } catch {
+        err => {
+            srv.close()
+            fail CliError { msg: "failed to open signal watcher: $err" }
+        },
+    }
+    defer { watcher.close() ?? () }
+
+    try {
+        bloom.server.serve_bloom_on_signals(state, move srv, watcher)?
+    } catch {
+        std.sys.IoError { kind, .. } => fail CliError { msg: "server I/O error: $kind" },
+        err => fail CliError { msg: "server route error: $err" },
+    }
+}
+
+priv fn run_cli(cfg: CliConfig) needs {
+    std.sys.Fs,
+    std.sys.Clock,
+    std.sys.Net,
+    std.sys.Dns,
+    std.sys.Poll,
+    std.sys.Signals,
+    std.sys.Random,
+    std.sys.TlsRoots,
+    std.sys.Stdio,
+} fails { CliError } {
+    if cfg.jwt_secret.len() < 32u64 {
+        fail CliError { msg: "JWT secret must be at least 32 bytes for HS256" }
+    }
+
+    if cfg.verify_pg {
+        let .Some(pg_url) = cfg.database_url else {
+            fail CliError { msg: "--verify-pg requires --database-url <postgres://...> (or DATABASE_URL)" }
+        }
+        let pool: sql.pg.Pool = try {
+            sql.pg.Pool.open_url(pg_url)?
+        } catch {
+            err => fail CliError { msg: "failed to open PostgreSQL pool: $err" }
+        }
+        defer pool.close()
+        let auth = bloom.server.AuthConfig { secret: cfg.jwt_secret.clone() }
+        provide { sql.pg.Pooled(pool) } {
+            run_pg_verification(auth)?
+        }
+        return
+    }
+
+    let bind_ip = parse_bind_ipv4(cfg.host)?
+    if cfg.database_url is .Some(pg_url) {
+        let pool: sql.pg.Pool = try {
+            sql.pg.Pool.open_url(pg_url)?
+        } catch {
+            err => fail CliError { msg: "failed to open PostgreSQL pool: $err" }
+        }
+        defer pool.close()
+        provide { sql.pg.Pooled(pool) } {
+            serve_active_db(cfg, bind_ip)?
+        }
+        return
+    }
+
+    try {
+        match cfg.sqlite_path {
+            .Some(path) => {
+                if path == ":memory:" {
+                    provide { sql.sqlite.Memory } {
+                        serve_active_db(cfg, bind_ip)?
+                    }
+                } else {
+                    provide { sql.sqlite.Open(path, .{}) } {
+                        serve_active_db(cfg, bind_ip)?
+                    }
+                }
+            },
+            .None => {
+                provide { sql.sqlite.Memory } {
+                    serve_active_db(cfg, bind_ip)?
+                }
+            },
+        }
+    } catch {
+        CliError { msg } => fail CliError { msg },
+        err => fail CliError { msg: "failed to open SQLite database: $err" },
+    }
+}
+
+pub fn main() -> u8 {
+    provide {
+        std.sys.SystemFs,
+        std.sys.Clock.Live,
+        std.sys.SystemProcess,
+        std.sys.Net.Live,
+        std.sys.Dns.Live,
+        std.sys.Poll.Live,
+        std.sys.Signals.Live,
+        std.sys.SystemEnv,
+        std.sys.SystemStdio,
+        std.sys.Random.Live,
+        std.sys.TlsRoots.Live,
+    } {
+        std.sys.Process.ignore_sigpipe()
+        let args: Vec<str> = std.os.args()
+        let cfg: CliConfig = try {
+            parse_cli(args.view_of())?
+        } catch {
+            CliError { msg } => {
+                std.sys.Stdio.eprintln("bloom-server: $msg")
+                print_usage()
+                return 2u8
+            },
+        }
+        if cfg.show_help {
+            print_usage()
+            return 0u8
+        }
+        try {
+            run_cli(cfg)?
+            0u8
+        } catch {
+            CliError { msg } => {
+                std.sys.Stdio.eprintln("bloom-server: $msg")
+                1u8
+            },
+        }
+    }
+}

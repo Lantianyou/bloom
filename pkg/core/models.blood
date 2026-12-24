@@ -1,0 +1,236 @@
+namespace bloom.core
+
+/// User online/availability status rendered in sidebar, avatars, and message headers.
+@derive(Copy, Eq, Hash, Show, std.Json)
+pub enum PresenceStatus {
+    Online,
+    Away,
+    InMeeting,
+    DoNotDisturb,
+    Offline,
+}
+
+pub fn PresenceStatus.as_code(p: PresenceStatus) -> str {
+    match p {
+        .Online => "online"
+        .Away => "away"
+        .InMeeting => "in_meeting"
+        .DoNotDisturb => "dnd"
+        .Offline => "offline"
+    }
+}
+
+pub fn PresenceStatus.from_code(code: str) -> PresenceStatus {
+    match code {
+        "online" => .Online
+        "away" => .Away
+        "in_meeting" => .InMeeting
+        "dnd" => .DoNotDisturb
+        _ => .Offline
+    }
+}
+
+/// Conversation container kind: public/private channels, 1:1 DMs, or group DMs.
+@derive(Copy, Eq, Hash, Show, std.Json)
+pub enum ChannelKind {
+    Public,
+    Private,
+    Direct,
+    GroupDirect,
+}
+
+pub fn ChannelKind.as_code(k: ChannelKind) -> str {
+    match k {
+        .Public => "public"
+        .Private => "private"
+        .Direct => "direct"
+        .GroupDirect => "group_direct"
+    }
+}
+
+pub fn ChannelKind.from_code(code: str) -> ChannelKind {
+    match code {
+        "private" => .Private
+        "direct" => .Direct
+        "group_direct" => .GroupDirect
+        _ => .Public
+    }
+}
+
+/// Structured message flavor supporting rich Enterprise IM cards.
+@derive(Copy, Eq, Hash, Show, std.Json)
+pub enum MessageKind {
+    Text,
+    System,
+    FileCard,
+    ApprovalCard,
+}
+
+pub fn MessageKind.as_code(k: MessageKind) -> str {
+    match k {
+        .Text => "text"
+        .System => "system"
+        .FileCard => "file_card"
+        .ApprovalCard => "approval_card"
+    }
+}
+
+pub fn MessageKind.from_code(code: str) -> MessageKind {
+    match code {
+        "system" => .System
+        "file_card" => .FileCard
+        "approval_card" => .ApprovalCard
+        _ => .Text
+    }
+}
+
+/// Operation kinds recorded in the local-first outbox and server monotonic sync log.
+@derive(Copy, Eq, Hash, Show, std.Json)
+pub enum SyncOpKind {
+    SendMessage,
+    EditMessage,
+    DeleteMessage,
+    ToggleReaction,
+    MarkChannelRead,
+}
+
+pub fn SyncOpKind.as_code(k: SyncOpKind) -> str {
+    match k {
+        .SendMessage => "send_message"
+        .EditMessage => "edit_message"
+        .DeleteMessage => "delete_message"
+        .ToggleReaction => "toggle_reaction"
+        .MarkChannelRead => "mark_channel_read"
+    }
+}
+
+pub fn SyncOpKind.from_code(code: str) -> SyncOpKind {
+    match code {
+        "edit_message" => .EditMessage
+        "delete_message" => .DeleteMessage
+        "toggle_reaction" => .ToggleReaction
+        "mark_channel_read" => .MarkChannelRead
+        _ => .SendMessage
+    }
+}
+
+/// Top-level tenant organization workspace.
+@derive(Eq, Show, std.Json)
+pub struct Workspace {
+    pub id: str,
+    pub slug: str,
+    pub name: str,
+    pub icon_text: str,
+    pub created_at_ms: i64,
+}
+
+/// Workspace member profile and live presence.
+@derive(Eq, Show, std.Json)
+pub struct User {
+    pub id: str,
+    pub workspace_id: str,
+    pub handle: str,
+    pub display_name: str,
+    pub title: str,
+    pub avatar_initials: str,
+    pub avatar_color: u32,
+    pub presence: PresenceStatus,
+    pub status_text: str,
+}
+
+/// Channel or Direct Message conversation.
+@derive(Eq, Show, std.Json)
+pub struct Channel {
+    pub id: str,
+    pub workspace_id: str,
+    pub section: str,
+    pub name: str,
+    pub topic: str,
+    pub kind: ChannelKind,
+    pub unread_count: i64,
+    pub mention_count: i64,
+    pub member_count: i64,
+    pub is_starred: bool,
+    pub is_muted: bool,
+    pub last_seq: i64,
+    pub peer_user_id: str,
+}
+
+/// Aggregated reaction pill on a message.
+@derive(Eq, Show, std.Json)
+pub struct ReactionGroup {
+    pub emoji: str,
+    pub count: i64,
+    pub reacted_by_me: bool,
+}
+
+/// A message in a channel or thread, supporting code snippets and rich IM cards.
+@derive(Eq, Show, std.Json)
+pub struct Message {
+    pub id: str,
+    pub workspace_id: str,
+    pub channel_id: str,
+    pub sender_id: str,
+    pub thread_root_id: str,
+    pub kind: MessageKind,
+    pub body: str,
+    pub code_snippet: str,
+    pub attachment_name: str,
+    pub attachment_meta: str,
+    pub created_at_ms: i64,
+    pub edited_at_ms: i64,
+    pub is_deleted: bool,
+    pub is_pinned: bool,
+    pub seq: i64,
+    pub client_op_id: str,
+    pub reply_count: i64,
+    pub reactions: Vec<ReactionGroup>,
+}
+
+/// Authoritative server-sequenced event in the workspace sync log.
+@derive(Eq, Show, std.Json)
+pub struct SyncEvent {
+    pub seq: i64,
+    pub workspace_id: str,
+    pub op_kind: SyncOpKind,
+    pub entity_id: str,
+    pub channel_id: str,
+    pub actor_id: str,
+    pub client_op_id: str,
+    pub payload_json: str,
+    pub created_at_ms: i64,
+}
+
+/// Client-side queued local-first mutation awaiting server acknowledgment.
+@derive(Eq, Show, std.Json)
+pub struct PendingOp {
+    pub client_op_id: str,
+    pub workspace_id: str,
+    pub op_kind: SyncOpKind,
+    pub channel_id: str,
+    pub entity_id: str,
+    pub payload_json: str,
+    pub created_at_ms: i64,
+    pub attempts: i64,
+}
+
+/// Validates a message body before optimistic persistence or server acceptance.
+pub fn validate_message_body(body: str) -> str fails { DomainError } {
+    let trimmed = body.trim()
+    if trimmed.is_empty() {
+        fail DomainError.InvalidInput { message: "message body cannot be empty" }
+    }
+    if trimmed.len() > 16_384u64 {
+        fail DomainError.InvalidInput { message: "message body exceeds 16 KiB limit" }
+    }
+    trimmed
+}
+
+/// Validates a channel name (lowercase ASCII slug or concise CJK/Latin label).
+pub fn validate_channel_name(name: str) -> str fails { DomainError } {
+    let trimmed = name.trim()
+    if trimmed.is_empty() || trimmed.len() > 80u64 {
+        fail DomainError.InvalidInput { message: "channel name must be 1..=80 bytes" }
+    }
+    trimmed
+}

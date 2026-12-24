@@ -1,0 +1,39 @@
+namespace bloom.protocol
+
+/// Client -> Server WebSocket JSON envelope over RFC 6455 text frames.
+@derive(Eq, Show, std.Json)
+pub enum ClientFrame {
+    Subscribe { workspace_id: str, after_seq: i64 },
+    Ping { ts_ms: i64 },
+    Typing { channel_id: str, is_typing: bool },
+    Presence { status: bloom.core.PresenceStatus },
+    PushOp { op: bloom.core.PendingOp },
+}
+
+/// Server -> Client WebSocket JSON envelope over RFC 6455 text frames.
+@derive(Eq, Show, std.Json)
+pub enum ServerFrame {
+    Hello { user_id: str, server_time_ms: i64, head_seq: i64 },
+    Event { event: bloom.core.SyncEvent },
+    OpAck { client_op_id: str, seq: i64, entity_id: str, deduplicated: bool },
+    Typing { channel_id: str, user_id: str, is_typing: bool },
+    Presence { user_id: str, status: bloom.core.PresenceStatus },
+    Pong { ts_ms: i64 },
+    Error { code: str, message: str },
+}
+
+pub fn encode_client_frame(frame: ClientFrame) -> str {
+    std.json.encode(frame)
+}
+
+pub fn decode_client_frame(raw: str) -> ClientFrame fails { std.json.Bad } {
+    std.json.decode<ClientFrame>(raw)?
+}
+
+pub fn encode_server_frame(frame: ServerFrame) -> str {
+    std.json.encode(frame)
+}
+
+pub fn decode_server_frame(raw: str) -> ServerFrame fails { std.json.Bad } {
+    std.json.decode<ServerFrame>(raw)?
+}

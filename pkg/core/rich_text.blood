@@ -1,0 +1,83 @@
+namespace bloom.core
+
+/// Inline rich-text segment parsed from message bodies for crisp rendering without raw markdown noise.
+@derive(Eq, Show)
+pub enum RichKind {
+    Plain,
+    Code,
+    Mention,
+    ChannelRef,
+}
+
+@derive(Eq, Show)
+pub struct RichSpan {
+    pub kind: RichKind,
+    pub text: str,
+}
+
+priv fn is_ref_char(b: u8) -> bool {
+    (b >= 'a' && b <= 'z')
+        || (b >= 'A' && b <= 'Z')
+        || (b >= '0' && b <= '9')
+        || b == '_'
+        || b == '-'
+        || b == '.'
+}
+
+/// Parses inline `` `code` ``, `@mention`, and `#channel` spans from UTF-8 text.
+/// Preserves CJK and arbitrary UTF-8 characters safely on byte boundaries.
+pub fn parse_rich_spans(input: str) -> Vec<RichSpan> {
+    let spans: Vec<RichSpan> = []
+    let n = input.len()
+    let i: u64 = 0
+    let plain_start: u64 = 0
+    while i < n {
+        let b = input.byte(i)
+        if b == '`' {
+            let end = i + 1
+            while end < n && input.byte(end) != '`' {
+                end += 1
+            }
+            if end < n && end > i + 1 {
+                if i > plain_start {
+                    spans.push(RichSpan { kind: .Plain, text: input[plain_start..i].clone() })
+                }
+                spans.push(RichSpan { kind: .Code, text: input[(i + 1)..end].clone() })
+                i = end + 1
+                plain_start = i
+                continue
+            }
+        } else if (b == '@' || b == '#') && (i == 0 || input.byte(i - 1) == ' ' || input.byte(i - 1) == '\n') {
+            let end = i + 1
+            while end < n && is_ref_char(input.byte(end)) {
+                end += 1
+            }
+            if end > i + 1 {
+                if i > plain_start {
+                    spans.push(RichSpan { kind: .Plain, text: input[plain_start..i].clone() })
+                }
+                let kind: RichKind = if b == '@' { .Mention } else { .ChannelRef }
+                spans.push(RichSpan { kind, text: input[i..end].clone() })
+                i = end
+                plain_start = i
+                continue
+            }
+        }
+        i += 1
+    }
+    if plain_start < n {
+        spans.push(RichSpan { kind: .Plain, text: input[plain_start..n].clone() })
+    }
+    spans
+}
+
+/// Formats a compact clock string (`HH:MM`) from Unix milliseconds (UTC+8 display offset supported).
+pub fn format_time_hm(epoch_ms: i64, tz_offset_min: i64) -> str {
+    let total_min = (epoch_ms / 60_000) + tz_offset_min
+    let day_min = ((total_min % 1440) + 1440) % 1440
+    let hh = day_min / 60
+    let mm = day_min % 60
+    let h_str = if hh < 10 { "0$hh" } else { "$hh" }
+    let m_str = if mm < 10 { "0$mm" } else { "$mm" }
+    "$h_str:$m_str"
+}

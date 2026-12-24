@@ -1,0 +1,134 @@
+namespace bloom.ui
+
+/// Complete semantic color palette for Bloom in Dark and Light modes.
+/// Tuned for high legibility (WCAG AA+), calm elevation steps, and bilingual CJK+Latin text.
+@derive(Copy)
+pub struct Palette {
+    pub bg_rail: ui.Color,
+    pub bg_sidebar: ui.Color,
+    pub bg_canvas: ui.Color,
+    pub bg_elevated: ui.Color,
+    pub bg_card: ui.Color,
+    pub bg_overlay: ui.Color,
+    pub bg_selected: ui.Color,
+    pub bg_hover: ui.Color,
+    pub border_subtle: ui.Color,
+    pub border_strong: ui.Color,
+    pub text_primary: ui.Color,
+    pub text_secondary: ui.Color,
+    pub text_muted: ui.Color,
+    pub accent: ui.Color,
+    pub accent_hover: ui.Color,
+    pub accent_soft: ui.Color,
+    pub accent_fg: ui.Color,
+    pub ok: ui.Color,
+    pub ok_soft: ui.Color,
+    pub warn: ui.Color,
+    pub warn_soft: ui.Color,
+    pub danger: ui.Color,
+    pub danger_soft: ui.Color,
+    pub code_bg: ui.Color,
+    pub code_fg: ui.Color,
+    pub mention_bg: ui.Color,
+    pub mention_fg: ui.Color,
+    pub rail_active_bg: ui.Color,
+    pub scrim: ui.Color,
+}
+
+@inline
+pub fn rgb(hex: u32) -> ui.Color {
+    ui.Color.from_rgb(hex, 1.0)
+}
+
+@inline
+pub fn rgba(hex: u32, alpha: f32) -> ui.Color {
+    ui.Color.from_rgb(hex, alpha)
+}
+
+/// Returns the calibrated Bloom color palette for `theme`.
+pub fn palette(theme: ui.tokens.Theme) -> Palette {
+    match theme {
+        ui.tokens.Theme.Dark => Palette {
+            bg_rail: rgb(0x0b0e14u32)
+            bg_sidebar: rgb(0x11151eu32)
+            bg_canvas: rgb(0x161b25u32)
+            bg_elevated: rgb(0x1c222fu32)
+            bg_card: rgb(0x191f2bu32)
+            bg_overlay: rgb(0x1f2634u32)
+            bg_selected: rgb(0x232c3fu32)
+            bg_hover: rgb(0x1b2230u32)
+            border_subtle: rgb(0x242c3du32)
+            border_strong: rgb(0x333f57u32)
+            text_primary: rgb(0xedf1f8u32)
+            text_secondary: rgb(0x9ea9bfu32)
+            text_muted: rgb(0x6c778fu32)
+            accent: rgb(0x6375ffu32)
+            accent_hover: rgb(0x7686ffu32)
+            accent_soft: rgba(0x6375ffu32, 0.16)
+            accent_fg: rgb(0xffffffu32)
+            ok: rgb(0x34d399u32)
+            ok_soft: rgba(0x34d399u32, 0.14)
+            warn: rgb(0xfbbf24u32)
+            warn_soft: rgba(0xfbbf24u32, 0.15)
+            danger: rgb(0xf87171u32)
+            danger_soft: rgba(0xf87171u32, 0.15)
+            code_bg: rgb(0x10141du32)
+            code_fg: rgb(0xcbd5f0u32)
+            mention_bg: rgba(0x6375ffu32, 0.18)
+            mention_fg: rgb(0xa5b4fcu32)
+            rail_active_bg: rgba(0x6375ffu32, 0.16)
+            scrim: rgba(0x05070bu32, 0.62)
+        }
+        ui.tokens.Theme.Light => Palette {
+            bg_rail: rgb(0xeaeef6u32)
+            bg_sidebar: rgb(0xf4f6fbu32)
+            bg_canvas: rgb(0xffffffu32)
+            bg_elevated: rgb(0xf8f9fdu32)
+            bg_card: rgb(0xf6f8fcu32)
+            bg_overlay: rgb(0xffffffu32)
+            bg_selected: rgb(0xe7ecfau32)
+            bg_hover: rgb(0xedf1f9u32)
+            border_subtle: rgb(0xe2e7f1u32)
+            border_strong: rgb(0xc8d1e2u32)
+            text_primary: rgb(0x141824u32)
+            text_secondary: rgb(0x4c566cu32)
+            text_muted: rgb(0x7a859cu32)
+            accent: rgb(0x4a5ae8u32)
+            accent_hover: rgb(0x3d4cd8u32)
+            accent_soft: rgba(0x4a5ae8u32, 0.12)
+            accent_fg: rgb(0xffffffu32)
+            ok: rgb(0x0d9488u32)
+            ok_soft: rgba(0x0d9488u32, 0.12)
+            warn: rgb(0xd97706u32)
+            warn_soft: rgba(0xd97706u32, 0.12)
+            danger: rgb(0xdc2626u32)
+            danger_soft: rgba(0xdc2626u32, 0.11)
+            code_bg: rgb(0xf1f4fau32)
+            code_fg: rgb(0x24304cu32)
+            mention_bg: rgba(0x4a5ae8u32, 0.12)
+            mention_fg: rgb(0x3b48c8u32)
+            rail_active_bg: rgba(0x4a5ae8u32, 0.13)
+            scrim: rgba(0x0f172au32, 0.36)
+        }
+    }
+}
+
+pub fn presence_color(status: bloom.core.PresenceStatus, pal: Palette) -> ui.Color {
+    match status {
+        .Online => pal.ok
+        .Away => pal.warn
+        .InMeeting => pal.accent
+        .DoNotDisturb => pal.danger
+        .Offline => pal.text_muted
+    }
+}
+
+pub fn presence_label(status: bloom.core.PresenceStatus) -> str {
+    match status {
+        .Online => "Online"
+        .Away => "Away"
+        .InMeeting => "In a meeting"
+        .DoNotDisturb => "Do not disturb"
+        .Offline => "Offline"
+    }
+}

@@ -1,0 +1,9 @@
+/// Wire DTOs, canonical REST routes, and RFC 6455 WebSocket JSON envelopes.
+Package {
+    name: "bloom.protocol"
+    caps: []
+    test_caps: []
+    deps: [
+        Dep { name: "bloom.core" },
+    ]
+}

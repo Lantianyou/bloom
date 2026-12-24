@@ -1,0 +1,16 @@
+/// Local-first sync engine: optimistic outbox, cursor catch-up, conflict merge, FTS5 search, and HTTP/WS transport.
+Package {
+    name: "bloom.sync"
+    caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler]
+    test_caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
+    deps: [
+        Dep { name: "bloom.core" },
+        Dep { name: "bloom.protocol" },
+        Dep { name: "bloom.storage", caps: [.Clock] },
+        Dep { name: "sql", source: .Blood, caps: [.Clock] },
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] },
+    ]
+    test_deps: [
+        Dep { name: "sql.sqlite", source: .Blood, caps: [.Clock, .Fs, .Stdio] },
+    ]
+}

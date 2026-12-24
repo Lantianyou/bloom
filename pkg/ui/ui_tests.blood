@@ -1,0 +1,75 @@
+namespace bloom.ui
+
+priv fn step_headless(s: AppState) -> (ui.Scene<Msg>, ui.FakeShell) {
+    let w = ui.Scene.open<Msg>(1024u64, 1440.0, 900.0)
+    let sh = ui.FakeShell {}
+    let text = ui.OutlineText { advance: 7.5 }
+    w.prefer(.Instant)
+    let _ = w.step_with(s, mut sh, text, draw_app)
+    (w, sh)
+}
+
+test "all primary Bloom Enterprise IM views render headlessly in Dark and Light modes" {
+    let s = sample_workspace_state(.Dark)
+    let (w1, _) = step_headless(s)
+    assert w1.slab.v.decl.len() > 80
+
+    s.theme = .Light
+    let (w2, _) = step_headless(s)
+    assert w2.slab.v.decl.len() > 80
+
+    s.active_tab = .Threads
+    let (w3, _) = step_headless(s)
+    assert w3.slab.v.decl.len() > 40
+
+    s.active_tab = .People
+    let (w4, _) = step_headless(s)
+    assert w4.slab.v.decl.len() > 50
+
+    s.active_tab = .Pinned
+    let (w5, _) = step_headless(s)
+    assert w5.slab.v.decl.len() > 40
+
+    s.active_tab = .Chat
+    s.right_panel = .ChannelInfo
+    let (w6, _) = step_headless(s)
+    assert w6.slab.v.decl.len() > 80
+
+    s.palette_open = true
+    s.palette_query = "gateway"
+    let (w7, _) = step_headless(s)
+    assert w7.slab.v.decl.len() > 80
+}
+
+test "IM state interactions send messages, send thread replies, toggle reactions, and emit UiIntents" {
+    let s = sample_workspace_state(.Dark)
+    let cmds = ui.Cmds.new<Msg>()
+
+    let before_msgs = s.messages.len()
+    update_state(mut s, Msg.SetComposerDraft { text: "Bloom Enterprise IM 本地优先同步测试" }, mut cmds)
+    update_state(mut s, Msg.SendChannelMessage, mut cmds)
+    assert s.messages.len() == before_msgs + 1
+    assert s.composer_draft == ""
+    assert s.pending_intents.len() == 1
+
+    update_state(mut s, Msg.SetThreadDraft { text: "Thread reply verified" }, mut cmds)
+    update_state(mut s, Msg.SendThreadReply, mut cmds)
+    assert s.messages.len() == before_msgs + 2
+
+    update_state(mut s, Msg.ToggleReaction { message_id: "m_1", emoji: "🚀" }, mut cmds)
+    assert s.messages[0].reactions[0].count == 4
+    assert !s.messages[0].reactions[0].reacted_by_me
+
+    assert s.theme is ui.tokens.Theme.Dark
+    update_state(mut s, Msg.ToggleTheme, mut cmds)
+    assert s.theme is ui.tokens.Theme.Light
+}
+
+test "bilingual line wrapper avoids dangling CJK punctuation" {
+    let lines = wrap_bilingual_lines("PostgreSQL 18 和本地 SQLite (`bsqlite`) 现在已经完全共用 bloom.storage 仓库层。", 32u64)
+    assert lines.len() >= 2
+    for ln in lines {
+        assert !ln.is_empty()
+        assert !ln.starts_with("，") && !ln.starts_with("。")
+    }
+}

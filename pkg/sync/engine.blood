@@ -1,0 +1,697 @@
+namespace bloom.sync
+
+@derive(sql.Row)
+priv struct MessageStateRow {
+    id: str,
+    channel_id: str,
+    seq: i64,
+    is_deleted: i64,
+}
+
+@derive(sql.Row)
+priv struct OutboxMetaRow {
+    client_op_id: str,
+    op_kind: str,
+    channel_id: str,
+    entity_id: str,
+    payload_json: str,
+}
+
+@derive(sql.Row)
+priv struct ReactionEventRow {
+    seq: i64,
+    payload_json: str,
+}
+
+/// Optimistically sends a message locally, refreshes FTS5, and enqueues a `SendMessage` outbox op atomically.
+pub fn send_message_local(
+    workspace_id: str,
+    channel_id: str,
+    sender_id: str,
+    thread_root_id: str,
+    kind: bloom.core.MessageKind,
+    body: str,
+    code_snippet: str = "",
+    attachment_name: str = "",
+    attachment_meta: str = "",
+) -> bloom.core.Message needs { sql.Db, std.sys.Clock } fails { SyncError } {
+    let validated = try {
+        bloom.core.validate_message_body(body)?
+    } catch {
+        e => fail map_domain_err(move e),
+    }
+    let now_ms = now_epoch_ms()
+    let message_id = next_local_id("msg")
+    let client_op_id = next_local_id("op")
+    let msg = bloom.core.Message {
+        id: message_id.clone()
+        workspace_id: workspace_id.clone()
+        channel_id: channel_id.clone()
+        sender_id: sender_id.clone()
+        thread_root_id: thread_root_id.clone()
+        kind
+        body: validated.clone()
+        code_snippet: code_snippet.clone()
+        attachment_name: attachment_name.clone()
+        attachment_meta: attachment_meta.clone()
+        created_at_ms: now_ms
+        edited_at_ms: 0
+        is_deleted: false
+        is_pinned: false
+        seq: 0
+        client_op_id: client_op_id.clone()
+        reply_count: 0
+        reactions: []
+    }
+    let payload = bloom.protocol.SendMessagePayload {
+        message_id: message_id.clone()
+        channel_id: channel_id.clone()
+        thread_root_id: thread_root_id.clone()
+        kind
+        body: validated.clone()
+        code_snippet: code_snippet.clone()
+        attachment_name: attachment_name.clone()
+        attachment_meta: attachment_meta.clone()
+    }
+    let op = bloom.core.PendingOp {
+        client_op_id
+        workspace_id: workspace_id.clone()
+        op_kind: .SendMessage
+        channel_id: channel_id.clone()
+        entity_id: message_id
+        payload_json: std.json.encode(payload)
+        created_at_ms: now_ms
+        attempts: 0
+    }
+    try {
+        sql.tx_write(|mut tx| {
+            provide { sql.InTx(tx.id()) } {
+                bloom.storage.upsert_message(msg.clone())?
+                bloom.storage.index_message_fts(msg.id, msg.channel_id, msg.body)?
+                bloom.storage.enqueue_outbox_op(op.clone())?
+            }
+        })?
+    } catch {
+        e => fail map_sql_err(e),
+    }
+    msg
+}
+
+/// Optimistically edits a local message, refreshes FTS5, and enqueues an `EditMessage` outbox op atomically.
+pub fn edit_message_local(
+    workspace_id: str,
+    channel_id: str,
+    message_id: str,
+    body: str,
+) -> bloom.core.PendingOp needs { sql.Db, std.sys.Clock } fails { SyncError } {
+    let validated = try {
+        bloom.core.validate_message_body(body)?
+    } catch {
+        e => fail map_domain_err(move e),
+    }
+    let now_ms = now_epoch_ms()
+    let client_op_id = next_local_id("op")
+    let payload = bloom.protocol.EditMessagePayload {
+        message_id: message_id.clone()
+        body: validated.clone()
+    }
+    let op = bloom.core.PendingOp {
+        client_op_id
+        workspace_id: workspace_id.clone()
+        op_kind: .EditMessage
+        channel_id: channel_id.clone()
+        entity_id: message_id.clone()
+        payload_json: std.json.encode(payload)
+        created_at_ms: now_ms
+        attempts: 0
+    }
+    let updated = try {
+        sql.tx_write(|mut tx| -> i64 {
+            provide { sql.InTx(tx.id()) } {
+                let rows = bloom.storage.edit_message(message_id, validated, now_ms, 0)?
+                if rows > 0 {
+                    bloom.storage.index_message_fts(message_id, channel_id, validated)?
+                    bloom.storage.enqueue_outbox_op(op.clone())?
+                }
+                rows
+            }
+        })?
+    } catch {
+        e => fail map_sql_err(e),
+    }
+    if updated == 0 {
+        fail SyncError.Domain { error: .NotFound { entity: "message:$message_id" } }
+    }
+    op
+}
+
+/// Optimistically soft-deletes a local message, removes it from FTS5, and enqueues `DeleteMessage` atomically.
+pub fn delete_message_local(
+    workspace_id: str,
+    channel_id: str,
+    message_id: str,
+) -> bloom.core.PendingOp needs { sql.Db, std.sys.Clock } fails { SyncError } {
+    let now_ms = now_epoch_ms()
+    let client_op_id = next_local_id("op")
+    let payload = bloom.protocol.DeleteMessagePayload {
+        message_id: message_id.clone()
+    }
+    let op = bloom.core.PendingOp {
+        client_op_id
+        workspace_id: workspace_id.clone()
+        op_kind: .DeleteMessage
+        channel_id: channel_id.clone()
+        entity_id: message_id.clone()
+        payload_json: std.json.encode(payload)
+        created_at_ms: now_ms
+        attempts: 0
+    }
+    let updated = try {
+        sql.tx_write(|mut tx| -> i64 {
+            provide { sql.InTx(tx.id()) } {
+                let rows = bloom.storage.soft_delete_message(message_id, 0)?
+                if rows > 0 {
+                    bloom.storage.index_message_fts(message_id, channel_id, "")?
+                    bloom.storage.enqueue_outbox_op(op.clone())?
+                }
+                rows
+            }
+        })?
+    } catch {
+        e => fail map_sql_err(e),
+    }
+    if updated == 0 {
+        fail SyncError.Domain { error: .NotFound { entity: "message:$message_id" } }
+    }
+    op
+}
+
+/// Optimistically toggles an emoji reaction locally and enqueues `ToggleReaction` atomically.
+pub fn toggle_reaction_local(
+    workspace_id: str,
+    channel_id: str,
+    message_id: str,
+    user_id: str,
+    emoji: str,
+    active: bool,
+) -> bloom.core.PendingOp needs { sql.Db, std.sys.Clock } fails { SyncError } {
+    let trimmed = emoji.trim()
+    if trimmed.is_empty() {
+        fail SyncError.Domain { error: .InvalidInput { message: "reaction emoji cannot be empty" } }
+    }
+    let now_ms = now_epoch_ms()
+    let client_op_id = next_local_id("op")
+    let payload = bloom.protocol.ToggleReactionPayload {
+        message_id: message_id.clone()
+        emoji: trimmed.clone()
+        active
+    }
+    let op = bloom.core.PendingOp {
+        client_op_id
+        workspace_id: workspace_id.clone()
+        op_kind: .ToggleReaction
+        channel_id: channel_id.clone()
+        entity_id: message_id.clone()
+        payload_json: std.json.encode(payload)
+        created_at_ms: now_ms
+        attempts: 0
+    }
+    try {
+        sql.tx_write(|mut tx| {
+            provide { sql.InTx(tx.id()) } {
+                bloom.storage.set_reaction(message_id, user_id, trimmed, active, 0)?
+                bloom.storage.enqueue_outbox_op(op.clone())?
+            }
+        })?
+    } catch {
+        e => fail map_sql_err(e),
+    }
+    op
+}
+
+/// Optimistically advances a user's monotonic read cursor locally and enqueues `MarkChannelRead` atomically.
+pub fn mark_channel_read_local(
+    workspace_id: str,
+    user_id: str,
+    channel_id: str,
+    last_read_seq: i64,
+) -> bloom.core.PendingOp needs { sql.Db, std.sys.Clock } fails { SyncError } {
+    if last_read_seq < 0 {
+        fail SyncError.Domain { error: .InvalidInput { message: "last_read_seq must be non-negative" } }
+    }
+    let now_ms = now_epoch_ms()
+    let client_op_id = next_local_id("op")
+    let payload = bloom.protocol.MarkReadPayload {
+        channel_id: channel_id.clone()
+        last_read_seq
+    }
+    let op = bloom.core.PendingOp {
+        client_op_id
+        workspace_id: workspace_id.clone()
+        op_kind: .MarkChannelRead
+        channel_id: channel_id.clone()
+        entity_id: channel_id.clone()
+        payload_json: std.json.encode(payload)
+        created_at_ms: now_ms
+        attempts: 0
+    }
+    try {
+        sql.tx_write(|mut tx| {
+            provide { sql.InTx(tx.id()) } {
+                bloom.storage.upsert_read_cursor(user_id, channel_id, last_read_seq)?
+                bloom.storage.enqueue_outbox_op(op.clone())?
+            }
+        })?
+    } catch {
+        e => fail map_sql_err(e),
+    }
+    op
+}
+
+/// Applies a single authoritative remote `SyncEvent` atomically with deterministic conflict resolution:
+/// LWW by server `seq`, idempotent message upsert, reaction toggle convergence, monotonic read cursor,
+/// and preservation of uncommitted local edits still pending in `local_outbox`.
+/// Returns `true` if the event mutated local entity state, or `false` if skipped by conflict rules.
+pub fn apply_remote_event(ev: bloom.core.SyncEvent) -> bool needs { sql.Db, std.sys.Clock } fails { SyncError } {
+    let now_ms = now_epoch_ms()
+    let decoded = decode_event_payload(ev)?
+    try {
+        sql.tx_write(|mut tx| -> bool {
+            provide { sql.InTx(tx.id()) } {
+                apply_decoded_event_in_tx(ev, decoded, now_ms)?
+            }
+        })?
+    } catch {
+        e => fail map_sql_err(e),
+    }
+}
+
+/// Applies a batch of authoritative remote `SyncEvent`s atomically and returns the updated local cursor.
+pub fn apply_remote_events(
+    workspace_id: str,
+    events: Vec<bloom.core.SyncEvent>,
+    head_seq: i64 = 0,
+) -> i64 needs { sql.Db, std.sys.Clock } fails { SyncError } {
+    let now_ms = now_epoch_ms()
+    let decoded_list: Vec<DecodedEventPayload> = Vec.with_capacity(events.len())
+    for i in 0..events.len() {
+        decoded_list.push(decode_event_payload(events[i])?)
+    }
+    try {
+        sql.tx_write(|mut tx| -> i64 {
+            provide { sql.InTx(tx.id()) } {
+                for i in 0..events.len() {
+                    let _ = apply_decoded_event_in_tx(events[i], decoded_list[i], now_ms)?
+                }
+                if head_seq > 0 {
+                    bloom.storage.set_local_cursor(workspace_id, head_seq, now_ms)?
+                }
+                bloom.storage.get_local_cursor(workspace_id)?
+            }
+        })?
+    } catch {
+        e => fail map_sql_err(e),
+    }
+}
+
+/// Clears acknowledged outbox entries, reconciles provisional entity sequence numbers, and advances the local cursor.
+/// Returns the updated local cursor for `workspace_id`.
+pub fn apply_push_acks(
+    workspace_id: str,
+    resp: bloom.protocol.SyncPushResponse,
+) -> i64 needs { sql.Db, std.sys.Clock } fails { SyncError } {
+    let now_ms = now_epoch_ms()
+    try {
+        sql.tx_write(|mut tx| -> i64 {
+            provide { sql.InTx(tx.id()) } {
+                let max_seq = resp.head_seq
+                for ack in resp.acks {
+                    if ack.seq > max_seq {
+                        max_seq = ack.seq
+                    }
+                    let meta = sql"""
+SELECT client_op_id, op_kind, channel_id, entity_id, payload_json
+FROM local_outbox WHERE client_op_id = ${ack.client_op_id}
+""".query_opt<OutboxMetaRow>()?
+                    if meta is .Some(row) {
+                        let kind = bloom.core.SyncOpKind.from_code(row.op_kind)
+                        match kind {
+                            .SendMessage | .EditMessage | .DeleteMessage => {
+                                let _ = sql"""
+UPDATE messages SET seq = CASE WHEN ${ack.seq} > seq THEN ${ack.seq} ELSE seq END
+WHERE id = ${ack.entity_id}
+""".exec()?
+                                if !row.channel_id.is_empty() && ack.seq > 0 {
+                                    bloom.storage.bump_channel_last_seq(row.channel_id, ack.seq)?
+                                }
+                            }
+                            .ToggleReaction => {
+                                let _ = sql"""
+UPDATE message_reactions SET updated_seq = CASE WHEN ${ack.seq} > updated_seq THEN ${ack.seq} ELSE updated_seq END
+WHERE message_id = ${ack.entity_id} AND updated_seq < ${ack.seq}
+""".exec()?
+                            }
+                            .MarkChannelRead => ()
+                        }
+                    }
+                    bloom.storage.ack_outbox_op(ack.client_op_id)?
+                }
+                if max_seq > 0 {
+                    bloom.storage.set_local_cursor(workspace_id, max_seq, now_ms)?
+                }
+                bloom.storage.get_local_cursor(workspace_id)?
+            }
+        })?
+    } catch {
+        e => fail map_sql_err(e),
+    }
+}
+
+/// Hydrates local SQLite state atomically from a `WorkspaceBootstrapResponse`, preserving uncommitted outbox edits.
+/// Returns the updated local cursor for the workspace.
+pub fn apply_bootstrap(
+    boot: bloom.protocol.WorkspaceBootstrapResponse,
+) -> i64 needs { sql.Db, std.sys.Clock } fails { SyncError } {
+    let now_ms = now_epoch_ms()
+    try {
+        sql.tx_write(|mut tx| -> i64 {
+            provide { sql.InTx(tx.id()) } {
+                let ws_id = boot.workspace.id
+                bloom.storage.upsert_workspace(boot.workspace.clone())?
+                for u in boot.users {
+                    bloom.storage.upsert_user(u.clone())?
+                }
+                for ch in boot.channels {
+                    bloom.storage.upsert_channel(ch.clone())?
+                }
+                for m in boot.messages {
+                    let pending_msg_edit = has_pending_entity_op(ws_id, m.id, "", "edit_message", "delete_message")?
+                    if !pending_msg_edit {
+                        bloom.storage.upsert_message(m.clone())?
+                        if m.is_deleted {
+                            bloom.storage.index_message_fts(m.id, m.channel_id, "")?
+                        } else {
+                            bloom.storage.index_message_fts(m.id, m.channel_id, m.body)?
+                        }
+                    } else if m.seq > 0 {
+                        let _ = sql"""
+UPDATE messages SET seq = CASE WHEN ${m.seq} > seq THEN ${m.seq} ELSE seq END WHERE id = ${m.id}
+""".exec()?
+                        bloom.storage.bump_channel_last_seq(m.channel_id, m.seq)?
+                    }
+                    if !boot.current_user_id.is_empty() {
+                        for rx in m.reactions {
+                            if rx.reacted_by_me && !has_pending_reaction_op(ws_id, m.id, rx.emoji, "")? {
+                                bloom.storage.set_reaction(m.id, boot.current_user_id, rx.emoji, true, m.seq)?
+                            }
+                        }
+                    }
+                }
+                bloom.storage.set_local_cursor(ws_id, boot.head_seq, now_ms)?
+                bloom.storage.get_local_cursor(ws_id)?
+            }
+        })?
+    } catch {
+        e => fail map_sql_err(e),
+    }
+}
+
+priv enum DecodedEventPayload {
+    SendMessage { payload: bloom.protocol.SendMessagePayload },
+    EditMessage { payload: bloom.protocol.EditMessagePayload },
+    DeleteMessage { payload: bloom.protocol.DeleteMessagePayload },
+    ToggleReaction { payload: bloom.protocol.ToggleReactionPayload },
+    MarkChannelRead { payload: bloom.protocol.MarkReadPayload },
+}
+
+priv fn decode_event_payload(ev: bloom.core.SyncEvent) -> DecodedEventPayload fails { SyncError } {
+    match ev.op_kind {
+        .SendMessage => {
+            let p = try {
+                std.json.decode<bloom.protocol.SendMessagePayload>(ev.payload_json)?
+            } catch {
+                e => fail map_json_err(e),
+            }
+            .SendMessage { payload: p }
+        }
+        .EditMessage => {
+            let p = try {
+                std.json.decode<bloom.protocol.EditMessagePayload>(ev.payload_json)?
+            } catch {
+                e => fail map_json_err(e),
+            }
+            .EditMessage { payload: p }
+        }
+        .DeleteMessage => {
+            let p = try {
+                std.json.decode<bloom.protocol.DeleteMessagePayload>(ev.payload_json)?
+            } catch {
+                e => fail map_json_err(e),
+            }
+            .DeleteMessage { payload: p }
+        }
+        .ToggleReaction => {
+            let p = try {
+                std.json.decode<bloom.protocol.ToggleReactionPayload>(ev.payload_json)?
+            } catch {
+                e => fail map_json_err(e),
+            }
+            .ToggleReaction { payload: p }
+        }
+        .MarkChannelRead => {
+            let p = try {
+                std.json.decode<bloom.protocol.MarkReadPayload>(ev.payload_json)?
+            } catch {
+                e => fail map_json_err(e),
+            }
+            .MarkChannelRead { payload: p }
+        }
+    }
+}
+
+priv fn apply_decoded_event_in_tx(
+    ev: bloom.core.SyncEvent,
+    decoded: DecodedEventPayload,
+    now_ms: i64,
+) -> bool needs { sql.Db } fails { sql.Error } {
+    let applied = match decoded {
+        .SendMessage { payload } => apply_send_message_in_tx(ev, payload)?
+        .EditMessage { payload } => apply_edit_message_in_tx(ev, payload)?
+        .DeleteMessage { payload } => apply_delete_message_in_tx(ev, payload)?
+        .ToggleReaction { payload } => apply_toggle_reaction_in_tx(ev, payload)?
+        .MarkChannelRead { payload } => {
+            bloom.storage.upsert_read_cursor(ev.actor_id, payload.channel_id, payload.last_read_seq)?
+            true
+        }
+    }
+    bloom.storage.append_sync_event(ev)?
+    if !ev.client_op_id.is_empty() {
+        bloom.storage.ack_outbox_op(ev.client_op_id)?
+    }
+    bloom.storage.set_local_cursor(ev.workspace_id, ev.seq, now_ms)?
+    applied
+}
+
+priv fn apply_send_message_in_tx(
+    ev: bloom.core.SyncEvent,
+    payload: bloom.protocol.SendMessagePayload,
+) -> bool needs { sql.Db } fails { sql.Error } {
+    let msg_id = if payload.message_id.is_empty() { ev.entity_id } else { payload.message_id }
+    let ch_id = if payload.channel_id.is_empty() { ev.channel_id } else { payload.channel_id }
+    let existing = find_message_state(msg_id)?
+    let has_local_pending = has_pending_entity_op(ev.workspace_id, msg_id, ev.client_op_id, "edit_message", "delete_message")?
+    if existing is .Some(st) {
+        if has_local_pending {
+            if ev.seq > st.seq {
+                let _ = sql"UPDATE messages SET seq = ${ev.seq} WHERE id = $msg_id AND seq < ${ev.seq}".exec()?
+                bloom.storage.bump_channel_last_seq(ch_id, ev.seq)?
+            }
+            return false
+        }
+        if st.seq > ev.seq || st.is_deleted != 0 {
+            return false
+        }
+    }
+    let msg = bloom.core.Message {
+        id: msg_id.clone()
+        workspace_id: ev.workspace_id.clone()
+        channel_id: ch_id.clone()
+        sender_id: ev.actor_id.clone()
+        thread_root_id: payload.thread_root_id.clone()
+        kind: payload.kind
+        body: payload.body.clone()
+        code_snippet: payload.code_snippet.clone()
+        attachment_name: payload.attachment_name.clone()
+        attachment_meta: payload.attachment_meta.clone()
+        created_at_ms: ev.created_at_ms
+        edited_at_ms: 0
+        is_deleted: false
+        is_pinned: false
+        seq: ev.seq
+        client_op_id: ev.client_op_id.clone()
+        reply_count: 0
+        reactions: []
+    }
+    bloom.storage.upsert_message(msg)?
+    bloom.storage.index_message_fts(msg_id, ch_id, payload.body)?
+    true
+}
+
+priv fn apply_edit_message_in_tx(
+    ev: bloom.core.SyncEvent,
+    payload: bloom.protocol.EditMessagePayload,
+) -> bool needs { sql.Db } fails { sql.Error } {
+    let msg_id = if payload.message_id.is_empty() { ev.entity_id } else { payload.message_id }
+    if has_pending_entity_op(ev.workspace_id, msg_id, ev.client_op_id, "edit_message", "delete_message")? {
+        return false
+    }
+    let existing = find_message_state(msg_id)?
+    match existing {
+        .None => false
+        .Some(st) => {
+            if st.is_deleted != 0 || st.seq > ev.seq {
+                return false
+            }
+            let _ = bloom.storage.edit_message(msg_id, payload.body, ev.created_at_ms, ev.seq)?
+            bloom.storage.index_message_fts(msg_id, st.channel_id, payload.body)?
+            if ev.seq > 0 {
+                bloom.storage.bump_channel_last_seq(st.channel_id, ev.seq)?
+            }
+            true
+        }
+    }
+}
+
+priv fn apply_delete_message_in_tx(
+    ev: bloom.core.SyncEvent,
+    payload: bloom.protocol.DeleteMessagePayload,
+) -> bool needs { sql.Db } fails { sql.Error } {
+    let msg_id = if payload.message_id.is_empty() { ev.entity_id } else { payload.message_id }
+    if has_pending_entity_op(ev.workspace_id, msg_id, ev.client_op_id, "edit_message", "delete_message")? {
+        return false
+    }
+    let existing = find_message_state(msg_id)?
+    match existing {
+        .None => false
+        .Some(st) => {
+            if st.seq > ev.seq {
+                return false
+            }
+            let _ = bloom.storage.soft_delete_message(msg_id, ev.seq)?
+            bloom.storage.index_message_fts(msg_id, st.channel_id, "")?
+            if ev.seq > 0 {
+                bloom.storage.bump_channel_last_seq(st.channel_id, ev.seq)?
+            }
+            true
+        }
+    }
+}
+
+priv fn apply_toggle_reaction_in_tx(
+    ev: bloom.core.SyncEvent,
+    payload: bloom.protocol.ToggleReactionPayload,
+) -> bool needs { sql.Db } fails { sql.Error } {
+    let msg_id = if payload.message_id.is_empty() { ev.entity_id } else { payload.message_id }
+    if has_pending_reaction_op(ev.workspace_id, msg_id, payload.emoji, ev.client_op_id)? {
+        return false
+    }
+    let cur_seq = sql"""
+SELECT updated_seq FROM message_reactions
+WHERE message_id = $msg_id AND user_id = ${ev.actor_id} AND emoji = ${payload.emoji}
+""".scalar_opt<i64>()?
+    if cur_seq is .Some(existing_seq) {
+        if existing_seq > ev.seq {
+            return false
+        }
+    }
+    // Check sync_events history so an older add cannot resurrect a higher-seq removal.
+    let prior_events = sql"""
+SELECT seq, payload_json FROM sync_events
+WHERE workspace_id = ${ev.workspace_id}
+  AND op_kind = 'toggle_reaction'
+  AND entity_id = $msg_id
+  AND actor_id = ${ev.actor_id}
+  AND seq > ${ev.seq}
+""".query_as<ReactionEventRow>()?
+    for pe in prior_events {
+        let same_emoji = try {
+            let prev = std.json.decode<bloom.protocol.ToggleReactionPayload>(pe.payload_json)?
+            prev.emoji == payload.emoji
+        } catch {
+            std.json.Bad { .. } => false,
+        }
+        if same_emoji {
+            return false
+        }
+    }
+    bloom.storage.set_reaction(msg_id, ev.actor_id, payload.emoji, payload.active, ev.seq)?
+    true
+}
+
+priv fn find_message_state(message_id: str) -> Option<MessageStateRow> needs { sql.Db } fails { sql.Error } {
+    sql"SELECT id, channel_id, seq, is_deleted FROM messages WHERE id = $message_id"
+        .query_opt<MessageStateRow>()?
+}
+
+priv fn has_pending_entity_op(
+    workspace_id: str,
+    entity_id: str,
+    exclude_op_id: str,
+    kind_a: str,
+    kind_b: str,
+) -> bool needs { sql.Db } fails { sql.Error } {
+    let cnt = sql"""
+SELECT count(*) FROM local_outbox
+WHERE workspace_id = $workspace_id
+  AND entity_id = $entity_id
+  AND client_op_id != $exclude_op_id
+  AND (op_kind = $kind_a OR op_kind = $kind_b)
+""".scalar<i64>()?
+    cnt > 0
+}
+
+priv fn has_pending_single_op(
+    workspace_id: str,
+    entity_id: str,
+    exclude_op_id: str,
+    kind: str,
+) -> bool needs { sql.Db } fails { sql.Error } {
+    let cnt = sql"""
+SELECT count(*) FROM local_outbox
+WHERE workspace_id = $workspace_id
+  AND entity_id = $entity_id
+  AND client_op_id != $exclude_op_id
+  AND op_kind = $kind
+""".scalar<i64>()?
+    cnt > 0
+}
+
+priv fn has_pending_reaction_op(
+    workspace_id: str,
+    message_id: str,
+    emoji: str,
+    exclude_op_id: str,
+) -> bool needs { sql.Db } fails { sql.Error } {
+    let rows = sql"""
+SELECT client_op_id, op_kind, channel_id, entity_id, payload_json
+FROM local_outbox
+WHERE workspace_id = $workspace_id
+  AND entity_id = $message_id
+  AND client_op_id != $exclude_op_id
+  AND op_kind = 'toggle_reaction'
+""".query_as<OutboxMetaRow>()?
+    for row in rows {
+        let matched = try {
+            let p = std.json.decode<bloom.protocol.ToggleReactionPayload>(row.payload_json)?
+            p.emoji == emoji
+        } catch {
+            std.json.Bad { .. } => false,
+        }
+        if matched {
+            return true
+        }
+    }
+    false
+}
+
+

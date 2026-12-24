@@ -1,0 +1,150 @@
+namespace bloom.server
+
+/// Default bounded buffer size per WebSocket subscriber channel.
+priv const HUB_CHANNEL_CAP: u64 = 256u64
+
+priv linear struct HubSubscriber {
+    priv id: u64,
+    priv workspace_id: str,
+    priv user_id: str,
+    priv sink: std.sync.Sink<bloom.protocol.ServerFrame>,
+}
+
+priv linear struct HubInner {
+    priv next_id: u64,
+    priv subs: Vec<HubSubscriber>,
+}
+
+priv fn drop_hub_subscriber(move s: HubSubscriber) {
+    let HubSubscriber { id: _, workspace_id: _, user_id: _, sink } = move s
+    sink.close()
+    sink.release()
+}
+
+priv fn drop_hub_inner(move st: HubInner) {
+    let HubInner { next_id: _, subs } = move st
+    std.Vec.drain_with<HubSubscriber>(move subs, |move s: HubSubscriber| {
+        drop_hub_subscriber(move s)
+    })
+}
+
+/// Thread-safe pub/sub fan-out hub delivering `ServerFrame` messages to workspace subscribers.
+///
+/// Backed by `std.sync.Shared<std.sync.Mutex<...>>`. Clone handles with `RealtimeHub.share` and
+/// release every handle with `RealtimeHub.release`.
+pub struct RealtimeHub {
+    priv inner: std.sync.Shared<std.sync.Mutex<HubInner>>,
+}
+
+/// Creates a fresh empty `RealtimeHub`.
+pub fn RealtimeHub.new() -> RealtimeHub {
+    let inner = std.sync.Shared.new_mutex<HubInner>(HubInner {
+        next_id: 1u64,
+        subs: std.Vec.new_linear<HubSubscriber>(),
+    })
+    RealtimeHub { inner }
+}
+
+/// Clones a shared handle to the same `RealtimeHub`.
+pub fn RealtimeHub.share(hub: RealtimeHub) -> RealtimeHub {
+    RealtimeHub {
+        inner: std.sync.Shared.share<std.sync.Mutex<HubInner>>(hub.inner),
+    }
+}
+
+/// Releases this handle, closing and freeing all subscriber sinks when the last handle drops.
+pub fn RealtimeHub.release(move hub: RealtimeHub) {
+    let RealtimeHub { inner } = move hub
+    std.sync.Shared.release_mutex_with<HubInner>(move inner, |move st: HubInner| {
+        drop_hub_inner(move st)
+    })
+}
+
+/// Subscribes `(workspace_id, user_id)` to live workspace broadcasts.
+/// Returns `(subscriber_id, receiver_channel)`. Call `RealtimeHub.unsubscribe` and
+/// `std.sync.Channel.release` when the connection closes.
+pub fn RealtimeHub.subscribe(
+    hub: RealtimeHub,
+    workspace_id: str,
+    user_id: str,
+) -> (u64, std.sync.Channel<bloom.protocol.ServerFrame>) {
+    let ch: std.sync.Channel<bloom.protocol.ServerFrame> = std.sync.Channel.new<bloom.protocol.ServerFrame>(HUB_CHANNEL_CAP)
+    let sink: std.sync.Sink<bloom.protocol.ServerFrame> = ch.sink()
+    let sub_id: u64 = std.sync.Shared.with_mutex<HubInner, u64>(hub.inner, |mut st: HubInner| -> u64 {
+        let id = st.next_id
+        st.next_id += 1u64
+        std.Vec.push_linear<HubSubscriber>(mut st.subs, HubSubscriber {
+            id,
+            workspace_id: workspace_id.clone(),
+            user_id: user_id.clone(),
+            sink: move sink,
+        })
+        id
+    })
+    (sub_id, move ch)
+}
+
+/// Removes subscriber `sub_id` from the hub and closes its sink.
+pub fn RealtimeHub.unsubscribe(hub: RealtimeHub, sub_id: u64) {
+    if sub_id == 0u64 {
+        return
+    }
+    std.sync.Shared.with_mutex<HubInner, ()>(hub.inner, |mut st: HubInner| {
+        let prev: Vec<HubSubscriber> = std.mem.replace(mut st.subs, std.Vec.new_linear<HubSubscriber>())
+        let kept: Vec<HubSubscriber> = std.Vec.new_linear<HubSubscriber>()
+        while !std.Vec.is_empty_linear<HubSubscriber>(prev) {
+            match (try std.Vec.pop_linear<HubSubscriber>(mut prev)) {
+                .Ok(sub) => {
+                    if sub.id == sub_id {
+                        drop_hub_subscriber(move sub)
+                    } else {
+                        std.Vec.push_linear<HubSubscriber>(mut kept, move sub)
+                    }
+                },
+                .Err(_) => break,
+            }
+        }
+        std.Vec.drain_with<HubSubscriber>(move prev, |move s: HubSubscriber| {
+            drop_hub_subscriber(move s)
+        })
+        let old_empty = std.mem.replace(mut st.subs, move kept)
+        std.Vec.drain_with<HubSubscriber>(move old_empty, |move s: HubSubscriber| {
+            drop_hub_subscriber(move s)
+        })
+    })
+}
+
+/// Non-blocking fan-out of `frame` to every subscriber in `workspace_id`.
+/// Returns the number of subscribers whose channel accepted the frame.
+pub fn RealtimeHub.broadcast(
+    hub: RealtimeHub,
+    workspace_id: str,
+    frame: bloom.protocol.ServerFrame,
+) -> u64 {
+    std.sync.Shared.with_mutex<HubInner, u64>(hub.inner, |mut st: HubInner| -> u64 {
+        let delivered: u64 = 0u64
+        let view = std.Vec.view_linear<HubSubscriber>(st.subs)
+        for i in 0u64..view.len() {
+            if view[i].workspace_id == workspace_id {
+                if view[i].sink.try_send(frame.clone()) is .Ok(()) {
+                    delivered += 1u64
+                }
+            }
+        }
+        delivered
+    })
+}
+
+/// Returns the number of active subscribers for `workspace_id`.
+pub fn RealtimeHub.subscriber_count(hub: RealtimeHub, workspace_id: str) -> u64 {
+    std.sync.Shared.with_mutex<HubInner, u64>(hub.inner, |mut st: HubInner| -> u64 {
+        let count: u64 = 0u64
+        let view = std.Vec.view_linear<HubSubscriber>(st.subs)
+        for i in 0u64..view.len() {
+            if view[i].workspace_id == workspace_id {
+                count += 1u64
+            }
+        }
+        count
+    })
+}

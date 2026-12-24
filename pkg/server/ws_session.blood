@@ -1,0 +1,579 @@
+namespace bloom.server
+
+/// Maximum WebSocket frame payload accepted from a client (256 KiB).
+priv const WS_MAX_FRAME_BYTES: u64 = 262_144u64
+
+/// Maximum non-blocking reads drained per `WsSession.step` tick.
+priv const WS_MAX_READS_PER_STEP: u64 = 16u64
+
+/// Authenticated WebSocket upgrade context passed from `Exchange.handle` to `Exchange.on_upgrade`.
+@derive(Eq, Show)
+pub struct WsAuthContext {
+    pub user_id: str,
+    pub workspace_id: str,
+    pub after_seq: i64,
+}
+
+/// Active RFC 6455 WebSocket connection wrapping a linear `http.Duplex` and `RealtimeHub` receiver.
+pub linear struct WsSession {
+    priv duplex: http.Duplex,
+    priv auth: WsAuthContext,
+    priv rx: std.bytes.Bytes,
+    priv tx: std.bytes.Bytes,
+    priv tx_off: u64,
+    priv sub_id: u64,
+    priv subscribed_workspace: str,
+    priv hub_ch: Option<std.sync.Channel<bloom.protocol.ServerFrame>>,
+    priv closing: bool,
+    priv closed: bool,
+}
+
+priv fn queue_ws_text_frame(mut tx: std.bytes.Bytes, frame: bloom.protocol.ServerFrame) {
+    let encoded: str = bloom.protocol.encode_server_frame(frame)
+    let raw: [u8] = encoded
+    http.ws_encode_frame_into(mut tx, true, http.WS_OPCODE_TEXT, raw, Option.None)
+}
+
+priv fn queue_ws_close_code(mut tx: std.bytes.Bytes, code: u16) {
+    let payload: [u8; 2] = [(code >> 8u16).to_u8(), (code & 0xffu16).to_u8()]
+    http.ws_encode_frame_into(mut tx, true, http.WS_OPCODE_CLOSE, payload, Option.None)
+}
+
+priv fn release_opt_channel(move opt: Option<std.sync.Channel<bloom.protocol.ServerFrame>>) {
+    match move opt {
+        .Some(ch) => {
+            ch.close()
+            ch.release()
+        },
+        .None => (),
+    }
+}
+
+priv fn flush_ws_tx(
+    move duplex: http.Duplex,
+    mut tx: std.bytes.Bytes,
+    mut tx_off: u64,
+    mut closed: bool,
+) -> http.Duplex needs { std.sys.Net } {
+    let cur: http.Duplex = move duplex
+    while !closed && tx_off < tx.len() {
+        let pending: [u8] = tx.view_range(tx_off, tx.len())
+        let (next_d, flow): (http.Duplex, http.DuplexFlow) = cur.write(pending)
+        cur = move next_d
+        match flow {
+            .Moved { n } => {
+                if n == 0u64 { break }
+                tx_off += n
+            },
+            .Blocked => break,
+            .Ended | .Failed { .. } => {
+                closed = true
+                break
+            },
+        }
+    }
+    if tx_off >= tx.len() && tx.len() > 0u64 {
+        tx.clear()
+        tx_off = 0u64
+    } else if tx_off >= 4096u64 {
+        tx.consume(tx_off)
+        tx_off = 0u64
+    }
+    if !closed && cur.wants_write() {
+        let (next_d, fl): (http.Duplex, http.DuplexFlush) = cur.flush()
+        cur = move next_d
+        if fl is .Failed { .. } {
+            closed = true
+        }
+    }
+    move cur
+}
+
+priv fn update_user_presence_best_effort(
+    workspace_id: str,
+    user_id: str,
+    status: bloom.core.PresenceStatus,
+) needs { sql.Db } {
+    let code = status.as_code()
+    let _ = try {
+        let _ = sql"UPDATE users SET presence = $code WHERE id = $user_id AND workspace_id = $workspace_id".exec()?
+    }
+}
+
+priv fn dispatch_client_frame(
+    auth: WsAuthContext,
+    raw_text: str,
+    hub: RealtimeHub,
+    mut tx: std.bytes.Bytes,
+    mut sub_id: u64,
+    mut subscribed_workspace: str,
+    mut hub_ch: Option<std.sync.Channel<bloom.protocol.ServerFrame>>,
+) needs { sql.Db, std.sys.Clock } {
+    let frame: bloom.protocol.ClientFrame = try {
+        bloom.protocol.decode_client_frame(raw_text)?
+    } catch {
+        _ => {
+            queue_ws_text_frame(mut tx, bloom.protocol.ServerFrame.Error {
+                code: "bad_frame",
+                message: "invalid ClientFrame JSON",
+            })
+            return
+        },
+    }
+
+    match move frame {
+        .Subscribe { workspace_id, after_seq } => {
+            let target_ws = if workspace_id.trim().is_empty() {
+                auth.workspace_id.clone()
+            } else {
+                workspace_id.trim()
+            }
+            if !target_ws.is_empty() && (sub_id == 0u64 || subscribed_workspace != target_ws) {
+                if sub_id != 0u64 {
+                    hub.unsubscribe(sub_id)
+                    let prev_ch = std.mem.replace(mut hub_ch, Option<std.sync.Channel<bloom.protocol.ServerFrame>>.None)
+                    release_opt_channel(move prev_ch)
+                }
+                let (new_id, new_ch) = hub.subscribe(target_ws, auth.user_id)
+                sub_id = new_id
+                subscribed_workspace = target_ws.clone()
+                let old_none = std.mem.replace(mut hub_ch, .Some(move new_ch))
+                release_opt_channel(move old_none)
+            }
+            if !target_ws.is_empty() {
+                match (try bloom.storage.list_sync_events_after(target_ws, after_seq, 500)) {
+                    .Ok(events) => {
+                        for ev in events {
+                            queue_ws_text_frame(mut tx, bloom.protocol.ServerFrame.Event { event: ev.clone() })
+                        }
+                    },
+                    .Err(_) => {
+                        queue_ws_text_frame(mut tx, bloom.protocol.ServerFrame.Error {
+                            code: "database_error",
+                            message: "failed to replay missed sync events",
+                        })
+                    },
+                }
+            }
+        },
+        .Ping { ts_ms } => {
+            queue_ws_text_frame(mut tx, bloom.protocol.ServerFrame.Pong { ts_ms })
+        },
+        .Typing { channel_id, is_typing } => {
+            let target_ws = if !subscribed_workspace.is_empty() {
+                subscribed_workspace.clone()
+            } else {
+                auth.workspace_id.clone()
+            }
+            if !target_ws.is_empty() {
+                let _ = hub.broadcast(target_ws, bloom.protocol.ServerFrame.Typing {
+                    channel_id,
+                    user_id: auth.user_id.clone(),
+                    is_typing,
+                })
+            }
+        },
+        .Presence { status } => {
+            let target_ws = if !subscribed_workspace.is_empty() {
+                subscribed_workspace.clone()
+            } else {
+                auth.workspace_id.clone()
+            }
+            if !target_ws.is_empty() {
+                update_user_presence_best_effort(target_ws, auth.user_id, status)
+                let _ = hub.broadcast(target_ws, bloom.protocol.ServerFrame.Presence {
+                    user_id: auth.user_id.clone(),
+                    status,
+                })
+            }
+        },
+        .PushOp { op } => {
+            let target_ws = if !op.workspace_id.trim().is_empty() {
+                op.workspace_id.trim()
+            } else if !subscribed_workspace.is_empty() {
+                subscribed_workspace.clone()
+            } else {
+                auth.workspace_id.clone()
+            }
+            try {
+                let ack = apply_sync_op(target_ws, auth.user_id, op, hub)?
+                queue_ws_text_frame(mut tx, bloom.protocol.ServerFrame.OpAck {
+                    client_op_id: ack.client_op_id,
+                    seq: ack.seq,
+                    entity_id: ack.entity_id,
+                    deduplicated: ack.deduplicated,
+                })
+            } catch {
+                bloom.core.DomainError.InvalidInput { message } => {
+                    queue_ws_text_frame(mut tx, bloom.protocol.ServerFrame.Error {
+                        code: "push_failed",
+                        message,
+                    })
+                },
+                bloom.core.DomainError.NotFound { entity } => {
+                    queue_ws_text_frame(mut tx, bloom.protocol.ServerFrame.Error {
+                        code: "push_failed",
+                        message: "not found: $entity",
+                    })
+                },
+                bloom.core.DomainError.Unauthorized => {
+                    queue_ws_text_frame(mut tx, bloom.protocol.ServerFrame.Error {
+                        code: "push_failed",
+                        message: "unauthorized",
+                    })
+                },
+                bloom.core.DomainError.Forbidden => {
+                    queue_ws_text_frame(mut tx, bloom.protocol.ServerFrame.Error {
+                        code: "push_failed",
+                        message: "forbidden",
+                    })
+                },
+                bloom.core.DomainError.Conflict { message } => {
+                    queue_ws_text_frame(mut tx, bloom.protocol.ServerFrame.Error {
+                        code: "push_failed",
+                        message,
+                    })
+                },
+                bloom.core.DomainError.Internal { message } => {
+                    queue_ws_text_frame(mut tx, bloom.protocol.ServerFrame.Error {
+                        code: "push_failed",
+                        message,
+                    })
+                },
+                _ => {
+                    queue_ws_text_frame(mut tx, bloom.protocol.ServerFrame.Error {
+                        code: "push_failed",
+                        message: "sync push failed",
+                    })
+                },
+            }
+        },
+    }
+}
+
+/// Opens a new `WsSession` on an upgraded `http.Duplex`, queues `ServerFrame.Hello`, and subscribes
+/// to `auth.workspace_id` on `hub` when present.
+pub fn WsSession.open(
+    move duplex: http.Duplex,
+    auth: WsAuthContext,
+    hub: RealtimeHub,
+) -> WsSession needs { sql.Db, std.sys.Clock } {
+    let tx: std.bytes.Bytes = std.bytes.Bytes.new()
+    let head_seq: i64 = if !auth.workspace_id.is_empty() {
+        (try bloom.storage.head_sync_seq(auth.workspace_id)).ok() ?? 0
+    } else {
+        0
+    }
+    queue_ws_text_frame(mut tx, bloom.protocol.ServerFrame.Hello {
+        user_id: auth.user_id.clone(),
+        server_time_ms: wall_now_ms(),
+        head_seq,
+    })
+
+    let sub_id: u64 = 0u64
+    let subscribed_workspace: str = ""
+    let hub_ch: Option<std.sync.Channel<bloom.protocol.ServerFrame>> = .None
+    if !auth.workspace_id.is_empty() {
+        let (sid, ch) = hub.subscribe(auth.workspace_id, auth.user_id)
+        sub_id = sid
+        subscribed_workspace = auth.workspace_id.clone()
+        let old_none = std.mem.replace(mut hub_ch, .Some(move ch))
+        release_opt_channel(move old_none)
+    }
+
+    WsSession {
+        duplex,
+        auth: auth.clone(),
+        rx: std.bytes.Bytes.new(),
+        tx,
+        tx_off: 0u64,
+        sub_id,
+        subscribed_workspace,
+        hub_ch,
+        closing: false,
+        closed: false,
+    }
+}
+
+/// Advances one non-blocking I/O and hub-delivery turn for `s`.
+/// Returns `(s, true)` while open or `(s, false)` when ready for `WsSession.close`.
+pub fn WsSession.step(
+    move s: WsSession,
+    hub: RealtimeHub,
+) -> (WsSession, bool) needs { sql.Db, std.sys.Clock, std.sys.Net } {
+    let WsSession {
+        duplex,
+        auth,
+        rx,
+        tx,
+        tx_off,
+        sub_id,
+        subscribed_workspace,
+        hub_ch,
+        closing,
+        closed,
+    } = move s
+
+    // 1. Drain outbound frames published through RealtimeHub.
+    if !closed && !closing {
+        if hub_ch is .Some(ch) {
+            loop {
+                match ch.try_recv() {
+                    .Ok(frame) => queue_ws_text_frame(mut tx, frame),
+                    .Err(_) => break,
+                }
+            }
+        }
+    }
+
+    // 2. Flush any queued outbound bytes first.
+    duplex = flush_ws_tx(move duplex, mut tx, mut tx_off, mut closed)
+
+    // 3. Read available bytes from the socket and decode RFC 6455 frames.
+    if !closed && !closing {
+        for _ in 0u64..WS_MAX_READS_PER_STEP {
+            let (next_d, flow): (http.Duplex, http.DuplexFlow) = duplex.read(mut rx, 8192u64)
+            duplex = move next_d
+            match flow {
+                .Moved { n } => {
+                    if n == 0u64 { break }
+                },
+                .Blocked => break,
+                .Ended | .Failed { .. } => {
+                    closed = true
+                    break
+                },
+            }
+            if rx.len() >= WS_MAX_FRAME_BYTES * 2u64 {
+                break
+            }
+        }
+
+        while !closed && !closing && rx.len() > 0u64 {
+            match http.ws_decode_frame(rx.view_of(), WS_MAX_FRAME_BYTES) {
+                .Incomplete => break,
+                .TooLarge { .. } => {
+                    queue_ws_close_code(mut tx, 1009u16)
+                    closing = true
+                    break
+                },
+                .Malformed => {
+                    queue_ws_close_code(mut tx, 1002u16)
+                    closing = true
+                    break
+                },
+                .Frame { frame, consumed } => {
+                    rx.consume(consumed)
+                    if !frame.masked {
+                        queue_ws_close_code(mut tx, 1002u16)
+                        closing = true
+                        break
+                    }
+                    if frame.opcode == http.WS_OPCODE_PING {
+                        http.ws_encode_frame_into(
+                            mut tx,
+                            true,
+                            http.WS_OPCODE_PONG,
+                            frame.payload.view_of(),
+                            Option.None,
+                        )
+                    } else if frame.opcode == http.WS_OPCODE_PONG {
+                        // Heartbeat acknowledged.
+                    } else if frame.opcode == http.WS_OPCODE_CLOSE {
+                        let close_payload = frame.payload.view_of()
+                        if close_payload.len() >= 2u64 {
+                            http.ws_encode_frame_into(mut tx, true, http.WS_OPCODE_CLOSE, close_payload, Option.None)
+                        } else {
+                            queue_ws_close_code(mut tx, 1000u16)
+                        }
+                        closing = true
+                        break
+                    } else if frame.opcode == http.WS_OPCODE_TEXT {
+                        match (try std.bytes.to_str(frame.payload.view_of())) {
+                            .Ok(text) => {
+                                dispatch_client_frame(
+                                    auth,
+                                    text,
+                                    hub,
+                                    mut tx,
+                                    mut sub_id,
+                                    mut subscribed_workspace,
+                                    mut hub_ch,
+                                )
+                            },
+                            .Err(_) => {
+                                queue_ws_close_code(mut tx, 1007u16)
+                                closing = true
+                                break
+                            },
+                        }
+                    }
+                },
+            }
+        }
+    }
+
+    // 4. Drain any hub broadcasts produced synchronously during dispatch (e.g. Typing/Presence/PushOp).
+    if !closed && !closing {
+        if hub_ch is .Some(ch) {
+            loop {
+                match ch.try_recv() {
+                    .Ok(frame) => queue_ws_text_frame(mut tx, frame),
+                    .Err(_) => break,
+                }
+            }
+        }
+    }
+
+    // 5. Flush newly queued replies immediately.
+    duplex = flush_ws_tx(move duplex, mut tx, mut tx_off, mut closed)
+
+    if closing && tx_off >= tx.len() {
+        closed = true
+    }
+
+    let alive = !closed
+    let next = WsSession {
+        duplex,
+        auth,
+        rx,
+        tx,
+        tx_off,
+        sub_id,
+        subscribed_workspace,
+        hub_ch,
+        closing,
+        closed,
+    }
+    (move next, alive)
+}
+
+/// Cleanly closes `s`, unsubscribing from `hub`, releasing its channel, and closing its `Duplex`.
+pub fn WsSession.close(move s: WsSession, hub: RealtimeHub) needs { std.sys.Net } {
+    let WsSession {
+        duplex,
+        auth: _,
+        rx: _,
+        tx: _,
+        tx_off: _,
+        sub_id,
+        subscribed_workspace: _,
+        hub_ch,
+        closing: _,
+        closed: _,
+    } = move s
+    if sub_id != 0u64 {
+        hub.unsubscribe(sub_id)
+    }
+    release_opt_channel(move hub_ch)
+    duplex.close()
+}
+
+priv linear struct WsRegistryInner {
+    priv next_flight: u64,
+    priv pending_auth: Map<u64, WsAuthContext>,
+    priv sessions: Vec<WsSession>,
+}
+
+/// Linear registry correlating HTTP `Outcome.Upgrade` hand-offs with live `WsSession` connections.
+pub linear struct WsRegistry {
+    priv inner: std.sync.Mutex<WsRegistryInner>,
+}
+
+/// Creates a fresh empty `WsRegistry`.
+pub fn WsRegistry.new() -> WsRegistry {
+    WsRegistry {
+        inner: std.sync.Mutex.new<WsRegistryInner>(WsRegistryInner {
+            next_flight: 1u64,
+            pending_auth: Map.new(),
+            sessions: std.Vec.new_linear<WsSession>(),
+        }),
+    }
+}
+
+/// Closes every active WebSocket session and consumes `r`.
+pub fn WsRegistry.close(move r: WsRegistry, hub: RealtimeHub) needs { std.sys.Net } {
+    let WsRegistry { inner } = move r
+    let st: WsRegistryInner = std.sync.Mutex.into_inner<WsRegistryInner>(move inner)
+    let WsRegistryInner { next_flight: _, pending_auth: _, sessions } = move st
+    for s in move sessions {
+        s.close(hub)
+    }
+}
+
+/// Registers an authenticated upgrade context and returns the `http.FlightId` for `Outcome.Upgrade`.
+pub fn WsRegistry.register_upgrade(r: WsRegistry, auth: WsAuthContext) -> http.FlightId {
+    let fid: u64 = std.sync.Mutex.with<WsRegistryInner, u64>(r.inner, |mut st: WsRegistryInner| -> u64 {
+        let id = st.next_flight
+        st.next_flight += 1u64
+        st.pending_auth.insert(id, auth.clone())
+        id
+    })
+    http.FlightId.new(fid)
+}
+
+/// Accepts a detached upgraded socket from `Exchange.on_upgrade`, opens a `WsSession`, and sends
+/// the initial `ServerFrame.Hello` frame immediately.
+pub fn WsRegistry.accept_upgrade(
+    r: WsRegistry,
+    flight: http.FlightId,
+    move detached: http.DetachedConn,
+    hub: RealtimeHub,
+) -> Option<http.DetachedConn> needs { sql.Db, std.sys.Clock, std.sys.Net } {
+    let auth_opt: Option<WsAuthContext> = std.sync.Mutex.with<WsRegistryInner, Option<WsAuthContext>>(
+        r.inner,
+        |mut st: WsRegistryInner| -> Option<WsAuthContext> {
+            st.pending_auth.remove(flight.raw())
+        },
+    )
+    let .Some(auth) = auth_opt else {
+        return .Some(move detached)
+    }
+
+    let duplex: http.Duplex = http.Duplex.from_detached(move detached)
+    let sess: WsSession = WsSession.open(move duplex, auth, hub)
+    let (stepped, alive): (WsSession, bool) = sess.step(hub)
+    if !alive {
+        stepped.close(hub)
+        return .None
+    }
+    std.sync.Mutex.with<WsRegistryInner, ()>(r.inner, |mut st: WsRegistryInner| {
+        std.Vec.push_linear<WsSession>(mut st.sessions, move stepped)
+    })
+    .None
+}
+
+/// Pumps all active WebSocket sessions once outside the registry mutex and closes finished ones.
+/// Returns the number of still-open WebSocket sessions.
+pub fn WsRegistry.pump(r: WsRegistry, hub: RealtimeHub) -> u64 needs { sql.Db, std.sys.Clock, std.sys.Net } {
+    let batch: Vec<WsSession> = std.sync.Mutex.with<WsRegistryInner, Vec<WsSession>>(
+        r.inner,
+        |mut st: WsRegistryInner| -> Vec<WsSession> {
+            std.mem.replace(mut st.sessions, std.Vec.new_linear<WsSession>())
+        },
+    )
+    let survivors: Vec<WsSession> = std.Vec.new_linear<WsSession>()
+    for sess in move batch {
+        let (next_sess, alive): (WsSession, bool) = sess.step(hub)
+        if alive {
+            std.Vec.push_linear<WsSession>(mut survivors, move next_sess)
+        } else {
+            next_sess.close(hub)
+        }
+    }
+
+    let remaining: u64 = std.Vec.len_linear<WsSession>(survivors)
+    std.sync.Mutex.with<WsRegistryInner, ()>(r.inner, |mut st: WsRegistryInner| {
+        for sess in move survivors {
+            std.Vec.push_linear<WsSession>(mut st.sessions, move sess)
+        }
+    })
+    remaining
+}
+
+/// Returns the number of currently tracked open WebSocket sessions.
+pub fn WsRegistry.active_count(r: WsRegistry) -> u64 {
+    std.sync.Mutex.with<WsRegistryInner, u64>(r.inner, |mut st: WsRegistryInner| -> u64 {
+        std.Vec.len_linear<WsSession>(st.sessions)
+    })
+}

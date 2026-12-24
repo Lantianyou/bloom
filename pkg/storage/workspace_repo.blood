@@ -1,0 +1,197 @@
+namespace bloom.storage
+
+@derive(sql.Row)
+priv struct WorkspaceRow {
+    id: str,
+    slug: str,
+    name: str,
+    icon_text: str,
+    created_at_ms: i64,
+}
+
+@derive(sql.Row)
+priv struct UserRow {
+    id: str,
+    workspace_id: str,
+    handle: str,
+    display_name: str,
+    title: str,
+    avatar_initials: str,
+    avatar_color: i64,
+    presence: str,
+    status_text: str,
+}
+
+@derive(sql.Row)
+priv struct ChannelRow {
+    id: str,
+    workspace_id: str,
+    section: str,
+    name: str,
+    topic: str,
+    kind: str,
+    member_count: i64,
+    is_starred: i64,
+    is_muted: i64,
+    last_seq: i64,
+    peer_user_id: str,
+}
+
+@derive(sql.Row)
+priv struct ReadCursorRow {
+    channel_id: str,
+    last_read_seq: i64,
+}
+
+pub fn upsert_workspace(ws: bloom.core.Workspace) needs { sql.Db } fails { sql.Error } {
+    let _ = sql"""
+INSERT INTO workspaces(id, slug, name, icon_text, created_at_ms)
+VALUES(${ws.id}, ${ws.slug}, ${ws.name}, ${ws.icon_text}, ${ws.created_at_ms})
+ON CONFLICT(id) DO UPDATE SET
+    slug = EXCLUDED.slug,
+    name = EXCLUDED.name,
+    icon_text = EXCLUDED.icon_text
+""".exec()?
+}
+
+pub fn get_workspace(workspace_id: str) -> Option<bloom.core.Workspace> needs { sql.Db } fails { sql.Error } {
+    let row = sql"SELECT id, slug, name, icon_text, created_at_ms FROM workspaces WHERE id = $workspace_id"
+        .query_opt<WorkspaceRow>()?
+    match move row {
+        .Some(r) => .Some(bloom.core.Workspace {
+            id: r.id
+            slug: r.slug
+            name: r.name
+            icon_text: r.icon_text
+            created_at_ms: r.created_at_ms
+        })
+        .None => .None
+    }
+}
+
+pub fn upsert_user(u: bloom.core.User) needs { sql.Db } fails { sql.Error } {
+    let color: i64 = u.avatar_color.to_i64()
+    let pres = u.presence.as_code()
+    let _ = sql"""
+INSERT INTO users(id, workspace_id, handle, display_name, title, avatar_initials, avatar_color, presence, status_text)
+VALUES(${u.id}, ${u.workspace_id}, ${u.handle}, ${u.display_name}, ${u.title}, ${u.avatar_initials}, $color, $pres, ${u.status_text})
+ON CONFLICT(id) DO UPDATE SET
+    display_name = EXCLUDED.display_name,
+    title = EXCLUDED.title,
+    avatar_initials = EXCLUDED.avatar_initials,
+    avatar_color = EXCLUDED.avatar_color,
+    presence = EXCLUDED.presence,
+    status_text = EXCLUDED.status_text
+""".exec()?
+}
+
+pub fn find_user_by_handle(workspace_id: str, handle: str) -> Option<bloom.core.User> needs { sql.Db } fails { sql.Error } {
+    let row = sql"""
+SELECT id, workspace_id, handle, display_name, title, avatar_initials, avatar_color, presence, status_text
+FROM users WHERE workspace_id = $workspace_id AND handle = $handle
+""".query_opt<UserRow>()?
+    match move row {
+        .Some(r) => .Some(user_from_row(move r))
+        .None => .None
+    }
+}
+
+pub fn list_users(workspace_id: str) -> Vec<bloom.core.User> needs { sql.Db } fails { sql.Error } {
+    let rows = sql"""
+SELECT id, workspace_id, handle, display_name, title, avatar_initials, avatar_color, presence, status_text
+FROM users WHERE workspace_id = $workspace_id ORDER BY id ASC
+""".query_as<UserRow>()?
+    let out: Vec<bloom.core.User> = Vec.with_capacity(rows.len())
+    for r in rows {
+        out.push(user_from_row(move r.clone()))
+    }
+    out
+}
+
+priv fn user_from_row(move r: UserRow) -> bloom.core.User {
+    bloom.core.User {
+        id: r.id
+        workspace_id: r.workspace_id
+        handle: r.handle
+        display_name: r.display_name
+        title: r.title
+        avatar_initials: r.avatar_initials
+        avatar_color: r.avatar_color.to_u32()
+        presence: bloom.core.PresenceStatus.from_code(r.presence)
+        status_text: r.status_text
+    }
+}
+
+pub fn upsert_channel(ch: bloom.core.Channel) needs { sql.Db } fails { sql.Error } {
+    let kind = ch.kind.as_code()
+    let starred: i64 = if ch.is_starred { 1 } else { 0 }
+    let muted: i64 = if ch.is_muted { 1 } else { 0 }
+    let _ = sql"""
+INSERT INTO channels(id, workspace_id, section, name, topic, kind, member_count, is_starred, is_muted, last_seq, peer_user_id)
+VALUES(${ch.id}, ${ch.workspace_id}, ${ch.section}, ${ch.name}, ${ch.topic}, $kind, ${ch.member_count}, $starred, $muted, ${ch.last_seq}, ${ch.peer_user_id})
+ON CONFLICT(id) DO UPDATE SET
+    section = EXCLUDED.section,
+    name = EXCLUDED.name,
+    topic = EXCLUDED.topic,
+    member_count = EXCLUDED.member_count,
+    is_starred = EXCLUDED.is_starred,
+    is_muted = EXCLUDED.is_muted,
+    last_seq = CASE WHEN EXCLUDED.last_seq > channels.last_seq THEN EXCLUDED.last_seq ELSE channels.last_seq END
+""".exec()?
+}
+
+pub fn bump_channel_last_seq(channel_id: str, seq: i64) needs { sql.Db } fails { sql.Error } {
+    let _ = sql"""
+UPDATE channels SET last_seq = $seq WHERE id = $channel_id AND last_seq < $seq
+""".exec()?
+}
+
+/// Monotonic read cursor update: never regresses a user's read position.
+pub fn upsert_read_cursor(user_id: str, channel_id: str, last_read_seq: i64) needs { sql.Db } fails { sql.Error } {
+    let _ = sql"""
+INSERT INTO read_cursors(user_id, channel_id, last_read_seq)
+VALUES($user_id, $channel_id, $last_read_seq)
+ON CONFLICT(user_id, channel_id) DO UPDATE SET
+    last_read_seq = CASE WHEN EXCLUDED.last_read_seq > read_cursors.last_read_seq THEN EXCLUDED.last_read_seq ELSE read_cursors.last_read_seq END
+""".exec()?
+}
+
+pub fn list_channels(workspace_id: str, current_user_id: str) -> Vec<bloom.core.Channel> needs { sql.Db } fails { sql.Error } {
+    let rows = sql"""
+SELECT id, workspace_id, section, name, topic, kind, member_count, is_starred, is_muted, last_seq, peer_user_id
+FROM channels WHERE workspace_id = $workspace_id ORDER BY id ASC
+""".query_as<ChannelRow>()?
+    let cursors = sql"""
+SELECT channel_id, last_read_seq FROM read_cursors WHERE user_id = $current_user_id
+""".query_as<ReadCursorRow>()?
+    let cursor_map: Map<str, i64> = Map.new()
+    for c in cursors {
+        cursor_map.insert(c.channel_id.clone(), c.last_read_seq)
+    }
+    let out: Vec<bloom.core.Channel> = Vec.with_capacity(rows.len())
+    for r in rows {
+        let read_seq = cursor_map.get_cloned(r.id) ?? 0
+        let unread = if r.last_seq > read_seq {
+            sql"SELECT count(*) FROM messages WHERE channel_id = ${r.id} AND thread_root_id = '' AND is_deleted = 0 AND seq > $read_seq"
+                .scalar<i64>()?
+        } else {
+            0
+        }
+        out.push(bloom.core.Channel {
+            id: r.id.clone()
+            workspace_id: r.workspace_id.clone()
+            section: r.section.clone()
+            name: r.name.clone()
+            topic: r.topic.clone()
+            kind: bloom.core.ChannelKind.from_code(r.kind)
+            unread_count: unread
+            mention_count: 0
+            member_count: r.member_count
+            is_starred: r.is_starred != 0
+            is_muted: r.is_muted != 0
+            last_seq: r.last_seq
+            peer_user_id: r.peer_user_id.clone()
+        })
+    }
+    out
+}

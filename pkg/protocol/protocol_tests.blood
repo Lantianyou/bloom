@@ -1,0 +1,44 @@
+namespace bloom.protocol
+
+test "websocket client and server frames round-trip through std.json" {
+    let cf = ClientFrame.Subscribe { workspace_id: "ws_bloom", after_seq: 42 }
+    let encoded_cf = encode_client_frame(cf)
+    assert decode_client_frame(encoded_cf)? == cf
+
+    let sf = ServerFrame.Hello { user_id: "u_mei", server_time_ms: 1798077900000, head_seq: 42 }
+    let encoded_sf = encode_server_frame(sf)
+    assert decode_server_frame(encoded_sf)? == sf
+
+    let typing = ServerFrame.Typing { channel_id: "ch_eng", user_id: "u_alex", is_typing: true }
+    assert decode_server_frame(encode_server_frame(typing))? == typing
+}
+
+test "sync push and pull DTOs encode and decode cleanly" {
+    let payload = SendMessagePayload {
+        message_id: "m_1"
+        channel_id: "ch_eng"
+        thread_root_id: ""
+        kind: .Text
+        body: "Bloom local-first 同步引擎已就绪"
+        code_snippet: ""
+        attachment_name: ""
+        attachment_meta: ""
+    }
+    let payload_json = std.json.encode(payload)
+    let op = bloom.core.PendingOp {
+        client_op_id: "op_101"
+        workspace_id: "ws_bloom"
+        op_kind: .SendMessage
+        channel_id: "ch_eng"
+        entity_id: "m_1"
+        payload_json: payload_json.clone()
+        created_at_ms: 1798077900000
+        attempts: 0
+    }
+    let req = SyncPushRequest { workspace_id: "ws_bloom", ops: [op] }
+    let raw = std.json.encode(req)
+    let back = std.json.decode<SyncPushRequest>(raw)?
+    assert back == req
+    let decoded_payload = std.json.decode<SendMessagePayload>(back.ops[0].payload_json)?
+    assert decoded_payload == payload
+}

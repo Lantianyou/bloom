@@ -1,0 +1,546 @@
+namespace bloom.sync
+
+priv fn seed_local_workspace() needs { sql.Db } fails { sql.Error } {
+    let _ = bloom.storage.init_local_schema()?
+    bloom.storage.upsert_workspace(bloom.core.Workspace {
+        id: "ws_bloom"
+        slug: "bloom"
+        name: "Bloom Labs"
+        icon_text: "B"
+        created_at_ms: 1798000000000
+    })?
+    bloom.storage.upsert_user(bloom.core.User {
+        id: "u_mei"
+        workspace_id: "ws_bloom"
+        handle: "mei"
+        display_name: "林梅"
+        title: "Staff Systems Engineer"
+        avatar_initials: "林"
+        avatar_color: 0x6374ffu32
+        presence: .Online
+        status_text: "Shipping local-first sync"
+    })?
+    bloom.storage.upsert_user(bloom.core.User {
+        id: "u_alex"
+        workspace_id: "ws_bloom"
+        handle: "alex"
+        display_name: "Alex Chen"
+        title: "Distributed Systems Engineer"
+        avatar_initials: "AC"
+        avatar_color: 0x2dd4bfu32
+        presence: .Online
+        status_text: "Reviewing sync protocol"
+    })?
+    bloom.storage.upsert_channel(bloom.core.Channel {
+        id: "ch_eng"
+        workspace_id: "ws_bloom"
+        section: "Engineering"
+        name: "core-architecture"
+        topic: "Local-first sync & SQLite"
+        kind: .Public
+        unread_count: 0
+        mention_count: 0
+        member_count: 12
+        is_starred: true
+        is_muted: false
+        last_seq: 0
+        peer_user_id: ""
+    })?
+}
+
+test "optimistic local mutations update SQLite, FTS5, and outbox atomically" {
+    provide { std.sys.Clock.Live, sql.sqlite.Memory } {
+        seed_local_workspace()?
+
+        // Send message
+        let msg = send_message_local(
+            "ws_bloom",
+            "ch_eng",
+            "u_mei",
+            "",
+            .Text,
+            "Optimistic local message with SQLite FTS5 indexing",
+        )?
+        assert bloom.storage.pending_op_count("ws_bloom")? == 1
+        let msgs = bloom.storage.list_channel_messages("ch_eng", "u_mei", 20)?
+        assert msgs.len() == 1 && msgs[0].id == msg.id
+        let fts1 = bloom.storage.search_messages_fts("Optimistic", 10)?
+        assert fts1.len() == 1 && fts1[0].message_id == msg.id
+
+        // Edit message and verify FTS5 refreshes
+        let _ = edit_message_local("ws_bloom", "ch_eng", msg.id, "Updated message mentioning PostgreSQL parity")?
+        assert bloom.storage.pending_op_count("ws_bloom")? == 2
+        assert bloom.storage.search_messages_fts("Optimistic", 10)?.len() == 0
+        assert bloom.storage.search_messages_fts("PostgreSQL", 10)?.len() == 1
+
+        // Toggle reaction
+        let _ = toggle_reaction_local("ws_bloom", "ch_eng", msg.id, "u_mei", "🚀", true)?
+        assert bloom.storage.pending_op_count("ws_bloom")? == 3
+        let msgs_rx = bloom.storage.list_channel_messages("ch_eng", "u_mei", 20)?
+        assert msgs_rx[0].reactions.len() == 1
+        assert msgs_rx[0].reactions[0].emoji == "🚀"
+        assert msgs_rx[0].reactions[0].reacted_by_me
+
+        // Mark channel read
+        let _ = mark_channel_read_local("ws_bloom", "u_mei", "ch_eng", 5)?
+        assert bloom.storage.pending_op_count("ws_bloom")? == 4
+
+        // Soft-delete message and verify FTS5 entry is removed
+        let _ = delete_message_local("ws_bloom", "ch_eng", msg.id)?
+        assert bloom.storage.pending_op_count("ws_bloom")? == 5
+        assert bloom.storage.list_channel_messages("ch_eng", "u_mei", 20)?.len() == 0
+        assert bloom.storage.search_messages_fts("PostgreSQL", 10)?.len() == 0
+    }
+}
+
+test "optimistic validation rejects empty message body without mutating outbox" {
+    provide { std.sys.Clock.Live, sql.sqlite.Memory } {
+        seed_local_workspace()?
+        let failed = try {
+            let _ = send_message_local("ws_bloom", "ch_eng", "u_mei", "", .Text, "   ")?
+            false
+        } catch {
+            SyncError.Domain { error: bloom.core.DomainError.InvalidInput { .. } } => true,
+            e => fail e,
+        }
+        assert failed
+        assert bloom.storage.pending_op_count("ws_bloom")? == 0
+    }
+}
+
+test "search_local queries FTS5 for English words and falls back seamlessly for CJK, punctuation, and channels" {
+    provide { std.sys.Clock.Live, sql.sqlite.Memory } {
+        seed_local_workspace()?
+
+        let m_en = send_message_local(
+            "ws_bloom",
+            "ch_eng",
+            "u_mei",
+            "",
+            .Text,
+            "PostgreSQL and SQLite share one portable repository layer",
+        )?
+        let m_zh = send_message_local(
+            "ws_bloom",
+            "ch_eng",
+            "u_mei",
+            "",
+            .Text,
+            "本地优先同步引擎已经通过离线检索测试 @mei #core-architecture",
+        )?
+
+        // English FTS5 hit
+        let en_hits = search_local("ws_bloom", "PostgreSQL", 10)?
+        assert en_hits.len() == 1
+        assert en_hits[0].kind == "message"
+        assert en_hits[0].id == m_en.id
+        assert en_hits[0].title == "#core-architecture"
+
+        // CJK fallback across messages
+        let zh_hits = search_local("ws_bloom", "同步", 10)?
+        assert zh_hits.len() == 1
+        assert zh_hits[0].kind == "message" && zh_hits[0].id == m_zh.id
+
+        // Punctuation query falls back cleanly without FTS5 syntax error
+        let mention_hits = search_local("ws_bloom", "@mei", 10)?
+        assert mention_hits.len() == 1 && mention_hits[0].id == m_zh.id
+
+        // Channel search
+        let ch_hits = search_local("ws_bloom", "core-architecture", 10)?
+        assert !ch_hits.is_empty()
+    }
+}
+
+test "remote event catch-up advances cursor and enforces deterministic conflict resolution" {
+    provide { std.sys.Clock.Live, sql.sqlite.Memory } {
+        seed_local_workspace()?
+
+        // Remote message arrives at seq 10
+        let send_ev = bloom.core.SyncEvent {
+            seq: 10
+            workspace_id: "ws_bloom"
+            op_kind: .SendMessage
+            entity_id: "m_remote_1"
+            channel_id: "ch_eng"
+            actor_id: "u_alex"
+            client_op_id: "op_remote_10"
+            payload_json: std.json.encode(bloom.protocol.SendMessagePayload {
+                message_id: "m_remote_1"
+                channel_id: "ch_eng"
+                thread_root_id: ""
+                kind: .Text
+                body: "Remote message v1"
+                code_snippet: ""
+                attachment_name: ""
+                attachment_meta: ""
+            })
+            created_at_ms: 1798078000000
+        }
+        assert apply_remote_event(send_ev)?
+        assert bloom.storage.get_local_cursor("ws_bloom")? == 10
+
+        // Newer edit at seq 12 wins
+        let edit_12 = bloom.core.SyncEvent {
+            seq: 12
+            workspace_id: "ws_bloom"
+            op_kind: .EditMessage
+            entity_id: "m_remote_1"
+            channel_id: "ch_eng"
+            actor_id: "u_alex"
+            client_op_id: "op_remote_12"
+            payload_json: std.json.encode(bloom.protocol.EditMessagePayload {
+                message_id: "m_remote_1"
+                body: "Remote message v2"
+            })
+            created_at_ms: 1798078010000
+        }
+        assert apply_remote_event(edit_12)?
+
+        // Stale edit at seq 11 is rejected by LWW-by-seq
+        let stale_edit_11 = bloom.core.SyncEvent {
+            seq: 11
+            workspace_id: "ws_bloom"
+            op_kind: .EditMessage
+            entity_id: "m_remote_1"
+            channel_id: "ch_eng"
+            actor_id: "u_alex"
+            client_op_id: "op_remote_11"
+            payload_json: std.json.encode(bloom.protocol.EditMessagePayload {
+                message_id: "m_remote_1"
+                body: "Stale overwrite attempt"
+            })
+            created_at_ms: 1798078005000
+        }
+        assert !apply_remote_event(stale_edit_11)?
+        let msgs_after_lww = bloom.storage.list_channel_messages("ch_eng", "u_mei", 20)?
+        assert msgs_after_lww.len() == 1 && msgs_after_lww[0].body == "Remote message v2"
+        assert bloom.storage.get_local_cursor("ws_bloom")? == 12
+
+        // Local uncommitted edit is preserved even when a higher-seq remote edit arrives
+        let local_edit_op = edit_message_local("ws_bloom", "ch_eng", "m_remote_1", "Uncommitted local draft")?
+        let remote_edit_15 = bloom.core.SyncEvent {
+            seq: 15
+            workspace_id: "ws_bloom"
+            op_kind: .EditMessage
+            entity_id: "m_remote_1"
+            channel_id: "ch_eng"
+            actor_id: "u_alex"
+            client_op_id: "op_remote_15"
+            payload_json: std.json.encode(bloom.protocol.EditMessagePayload {
+                message_id: "m_remote_1"
+                body: "Concurrent remote edit"
+            })
+            created_at_ms: 1798078020000
+        }
+        assert !apply_remote_event(remote_edit_15)?
+        assert bloom.storage.list_channel_messages("ch_eng", "u_mei", 20)?[0].body == "Uncommitted local draft"
+        assert bloom.storage.get_local_cursor("ws_bloom")? == 15
+
+        // Once the local op is acked, subsequent higher-seq remote edits apply normally
+        let _ = apply_push_acks("ws_bloom", bloom.protocol.SyncPushResponse {
+            acks: [bloom.protocol.SyncPushAck {
+                client_op_id: local_edit_op.client_op_id
+                seq: 16
+                entity_id: "m_remote_1"
+                deduplicated: false
+            }]
+            head_seq: 16
+        })?
+        assert bloom.storage.pending_op_count("ws_bloom")? == 0
+        let remote_edit_17 = bloom.core.SyncEvent {
+            seq: 17
+            workspace_id: "ws_bloom"
+            op_kind: .EditMessage
+            entity_id: "m_remote_1"
+            channel_id: "ch_eng"
+            actor_id: "u_alex"
+            client_op_id: "op_remote_17"
+            payload_json: std.json.encode(bloom.protocol.EditMessagePayload {
+                message_id: "m_remote_1"
+                body: "Post-ack remote edit"
+            })
+            created_at_ms: 1798078030000
+        }
+        assert apply_remote_event(remote_edit_17)?
+        assert bloom.storage.list_channel_messages("ch_eng", "u_mei", 20)?[0].body == "Post-ack remote edit"
+
+        // Reaction LWW convergence: seq 20 removal beats out-of-order seq 18 add
+        let rx_remove_20 = bloom.core.SyncEvent {
+            seq: 20
+            workspace_id: "ws_bloom"
+            op_kind: .ToggleReaction
+            entity_id: "m_remote_1"
+            channel_id: "ch_eng"
+            actor_id: "u_alex"
+            client_op_id: "op_rx_20"
+            payload_json: std.json.encode(bloom.protocol.ToggleReactionPayload {
+                message_id: "m_remote_1"
+                emoji: "🔥"
+                active: false
+            })
+            created_at_ms: 1798078040000
+        }
+        assert apply_remote_event(rx_remove_20)?
+        let rx_add_18 = bloom.core.SyncEvent {
+            seq: 18
+            workspace_id: "ws_bloom"
+            op_kind: .ToggleReaction
+            entity_id: "m_remote_1"
+            channel_id: "ch_eng"
+            actor_id: "u_alex"
+            client_op_id: "op_rx_18"
+            payload_json: std.json.encode(bloom.protocol.ToggleReactionPayload {
+                message_id: "m_remote_1"
+                emoji: "🔥"
+                active: true
+            })
+            created_at_ms: 1798078035000
+        }
+        assert !apply_remote_event(rx_add_18)?
+        assert bloom.storage.list_channel_messages("ch_eng", "u_mei", 20)?[0].reactions.len() == 0
+
+        // Monotonic read cursor: lower seq never regresses read position
+        let read_20 = bloom.core.SyncEvent {
+            seq: 21
+            workspace_id: "ws_bloom"
+            op_kind: .MarkChannelRead
+            entity_id: "ch_eng"
+            channel_id: "ch_eng"
+            actor_id: "u_mei"
+            client_op_id: "op_read_21"
+            payload_json: std.json.encode(bloom.protocol.MarkReadPayload {
+                channel_id: "ch_eng"
+                last_read_seq: 20
+            })
+            created_at_ms: 1798078050000
+        }
+        let read_5 = bloom.core.SyncEvent {
+            seq: 22
+            workspace_id: "ws_bloom"
+            op_kind: .MarkChannelRead
+            entity_id: "ch_eng"
+            channel_id: "ch_eng"
+            actor_id: "u_mei"
+            client_op_id: "op_read_22"
+            payload_json: std.json.encode(bloom.protocol.MarkReadPayload {
+                channel_id: "ch_eng"
+                last_read_seq: 5
+            })
+            created_at_ms: 1798078055000
+        }
+        assert apply_remote_event(read_20)?
+        assert apply_remote_event(read_5)?
+        let chs = bloom.storage.list_channels("ws_bloom", "u_mei")?
+        assert chs[0].unread_count == 0
+    }
+}
+
+test "HTTP stub transport drives auth session, bootstrap hydration, push outbox, and pull catch-up" {
+    provide { std.sys.Clock.Live, sql.sqlite.Memory, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        let _ = bloom.storage.init_local_schema()?
+
+        let session_reply = bloom.protocol.AuthSessionResponse {
+            token: "tok_stub_mei"
+            user_id: "u_mei"
+            workspace_id: "ws_bloom"
+            expires_at_s: 1798164400
+        }
+        http.ClientStubCtrl.on_json(http.Method.Post, bloom.protocol.ROUTE_AUTH_SESSION, 200u16, session_reply)
+
+        let boot_reply = bloom.protocol.WorkspaceBootstrapResponse {
+            workspace: bloom.core.Workspace {
+                id: "ws_bloom"
+                slug: "bloom"
+                name: "Bloom Labs"
+                icon_text: "B"
+                created_at_ms: 1798000000000
+            }
+            current_user_id: "u_mei"
+            users: [bloom.core.User {
+                id: "u_mei"
+                workspace_id: "ws_bloom"
+                handle: "mei"
+                display_name: "林梅"
+                title: "Staff Systems Engineer"
+                avatar_initials: "林"
+                avatar_color: 0x6374ffu32
+                presence: .Online
+                status_text: "Online"
+            }]
+            channels: [bloom.core.Channel {
+                id: "ch_eng"
+                workspace_id: "ws_bloom"
+                section: "Engineering"
+                name: "core-architecture"
+                topic: "Sync"
+                kind: .Public
+                unread_count: 0
+                mention_count: 0
+                member_count: 8
+                is_starred: true
+                is_muted: false
+                last_seq: 4
+                peer_user_id: ""
+            }]
+            messages: [bloom.core.Message {
+                id: "m_boot_1"
+                workspace_id: "ws_bloom"
+                channel_id: "ch_eng"
+                sender_id: "u_mei"
+                thread_root_id: ""
+                kind: .Text
+                body: "Bootstrapped workspace snapshot"
+                code_snippet: ""
+                attachment_name: ""
+                attachment_meta: ""
+                created_at_ms: 1798077000000
+                edited_at_ms: 0
+                is_deleted: false
+                is_pinned: false
+                seq: 4
+                client_op_id: "op_boot_4"
+                reply_count: 0
+                reactions: [bloom.core.ReactionGroup { emoji: "🎉", count: 1, reacted_by_me: true }]
+            }]
+            head_seq: 4
+        }
+        http.ClientStubCtrl.on_json(
+            http.Method.Get,
+            "/api/v1/workspaces/ws_bloom/bootstrap",
+            200u16,
+            boot_reply,
+        )
+
+        // 1. Auth session + bootstrap
+        let base_url = "http://127.0.0.1:8080"
+        let sess = create_session_http(base_url, bloom.protocol.AuthSessionRequest {
+            workspace_id: "ws_bloom"
+            user_handle: "mei"
+            display_name: "林梅"
+        })?
+        assert sess.token == "tok_stub_mei"
+
+        let boot = fetch_bootstrap_http(base_url, sess.token, "ws_bloom")?
+        let boot_cursor = apply_bootstrap(boot)?
+        assert boot_cursor == 4
+        assert bloom.storage.list_channel_messages("ch_eng", "u_mei", 20)?.len() == 1
+        assert search_local("ws_bloom", "Bootstrapped", 10)?.len() == 1
+
+        // 2. Local optimistic write -> push outbox + pull remote event via sync_once_http
+        let local_msg = send_message_local("ws_bloom", "ch_eng", "u_mei", "", .Text, "Queued while offline")?
+        assert bloom.storage.pending_op_count("ws_bloom")? == 1
+
+        let push_reply = bloom.protocol.SyncPushResponse {
+            acks: [bloom.protocol.SyncPushAck {
+                client_op_id: local_msg.client_op_id.clone()
+                seq: 5
+                entity_id: local_msg.id.clone()
+                deduplicated: false
+            }]
+            head_seq: 5
+        }
+        http.ClientStubCtrl.on_json(http.Method.Post, bloom.protocol.ROUTE_SYNC_PUSH, 200u16, push_reply)
+
+        let pull_reply = bloom.protocol.SyncPullResponse {
+            workspace_id: "ws_bloom"
+            events: [bloom.core.SyncEvent {
+                seq: 6
+                workspace_id: "ws_bloom"
+                op_kind: .SendMessage
+                entity_id: "m_peer_6"
+                channel_id: "ch_eng"
+                actor_id: "u_alex"
+                client_op_id: "op_peer_6"
+                payload_json: std.json.encode(bloom.protocol.SendMessagePayload {
+                    message_id: "m_peer_6"
+                    channel_id: "ch_eng"
+                    thread_root_id: ""
+                    kind: .Text
+                    body: "Pulled peer update from server"
+                    code_snippet: ""
+                    attachment_name: ""
+                    attachment_meta: ""
+                })
+                created_at_ms: 1798078100000
+            }]
+            head_seq: 6
+            has_more: false
+        }
+        http.ClientStubCtrl.on_json(http.Method.Get, bloom.protocol.ROUTE_SYNC_PULL, 200u16, pull_reply)
+
+        let report = sync_once_http(base_url, sess.token, "ws_bloom", 50)?
+        assert report.pushed_acks == 1u64
+        assert report.pulled_events == 1u64
+        assert report.head_seq == 6
+        assert report.pending_remaining == 0
+        assert bloom.storage.get_local_cursor("ws_bloom")? == 6
+        assert bloom.storage.list_channel_messages("ch_eng", "u_mei", 20)?.len() == 3
+
+        // Verify bearer header and pull query string recorded by Client.Stub
+        let recorded = http.ClientStubCtrl.requests()
+        assert recorded.len() == 4u64
+        assert recorded[1u64].headers.get("Authorization") == .Some("Bearer tok_stub_mei")
+        assert recorded[3u64].url.contains("workspace_id=ws_bloom&after_seq=5&limit=50")
+    }
+}
+
+test "HTTP transport surfaces structured API error responses as SyncError.HttpStatus" {
+    provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
+        http.ClientStubCtrl.on_json(
+            http.Method.Post,
+            bloom.protocol.ROUTE_SYNC_PUSH,
+            401u16,
+            bloom.protocol.ApiErrorBody { code: "unauthorized", message: "expired token" },
+        )
+        let got_401 = try {
+            let _ = push_outbox_http(
+                "http://127.0.0.1:8080/",
+                "bad_tok",
+                bloom.protocol.SyncPushRequest { workspace_id: "ws_bloom", ops: [] },
+            )?
+            false
+        } catch {
+            SyncError.HttpStatus { status, message } => status == 401u16 && message.contains("expired token"),
+            e => fail e,
+        }
+        assert got_401
+    }
+}
+
+test "search_local enforces workspace isolation and excludes soft-deleted messages" {
+    provide { std.sys.Clock.Live, sql.sqlite.Memory } {
+        seed_local_workspace()?
+        bloom.storage.upsert_workspace(bloom.core.Workspace {
+            id: "ws_other"
+            slug: "other"
+            name: "Other Org"
+            icon_text: "O"
+            created_at_ms: 1798000000000
+        })?
+        bloom.storage.upsert_channel(bloom.core.Channel {
+            id: "ch_other"
+            workspace_id: "ws_other"
+            section: "General"
+            name: "general"
+            topic: ""
+            kind: .Public
+            unread_count: 0
+            mention_count: 0
+            member_count: 2
+            is_starred: false
+            is_muted: false
+            last_seq: 0
+            peer_user_id: ""
+        })?
+
+        let keep = send_message_local("ws_bloom", "ch_eng", "u_mei", "", .Text, "SecretKeyword inside Bloom")?
+        let del = send_message_local("ws_bloom", "ch_eng", "u_mei", "", .Text, "SecretKeyword deleted message")?
+        let _ = send_message_local("ws_other", "ch_other", "u_mei", "", .Text, "SecretKeyword in other tenant")?
+        let _ = delete_message_local("ws_bloom", "ch_eng", del.id)?
+
+        let hits = search_local("ws_bloom", "SecretKeyword", 10)?
+        assert hits.len() == 1
+        assert hits[0].id == keep.id
+    }
+}
+

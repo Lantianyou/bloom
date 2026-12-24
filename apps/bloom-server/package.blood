@@ -1,0 +1,17 @@
+/// Bloom backend HTTP + WebSocket server executable backed by PostgreSQL (`sql.pg`) or dev SQLite.
+Package {
+    name: "bloom-server"
+    entry: "bloom_server.main"
+    caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
+    test_caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
+    deps: [
+        Dep { name: "bloom.core" },
+        Dep { name: "bloom.protocol" },
+        Dep { name: "bloom.storage", caps: [.Clock] },
+        Dep { name: "bloom.server", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] },
+        Dep { name: "sql", source: .Blood, caps: [.Clock] },
+        Dep { name: "sql.pg", source: .Blood, caps: [.Clock, .Fs, .Net, .Random] },
+        Dep { name: "sql.sqlite", source: .Blood, caps: [.Clock, .Fs, .Stdio] },
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] },
+    ]
+}

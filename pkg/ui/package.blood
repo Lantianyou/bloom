@@ -1,0 +1,12 @@
+/// Bloom Design System, CJK+Latin typography, custom components, workspace shell, and bilingual fixtures.
+Package {
+    name: "bloom.ui"
+    caps: []
+    test_caps: [.Env, .Fs, .Stdio]
+    deps: [
+        Dep { name: "bloom.core" },
+        Dep { name: "ui", allow_ffi: true },
+        Dep { name: "ui.tokens" },
+        Dep { name: "fuzzy", source: .Blood },
+    ]
+}

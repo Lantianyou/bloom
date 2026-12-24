@@ -1,0 +1,179 @@
+namespace bloom.storage
+
+@derive(sql.Row)
+priv struct SyncEventRow {
+    seq: i64,
+    workspace_id: str,
+    op_kind: str,
+    entity_id: str,
+    channel_id: str,
+    actor_id: str,
+    client_op_id: str,
+    payload_json: str,
+    created_at_ms: i64,
+}
+
+@derive(sql.Row)
+priv struct IdempotencyRow {
+    seq: i64,
+    entity_id: str,
+}
+
+@derive(sql.Row)
+priv struct OutboxRow {
+    client_op_id: str,
+    workspace_id: str,
+    op_kind: str,
+    channel_id: str,
+    entity_id: str,
+    payload_json: str,
+    created_at_ms: i64,
+    attempts: i64,
+}
+
+pub struct IdempotencyRecord {
+    pub seq: i64,
+    pub entity_id: str,
+}
+
+pub fn head_sync_seq(workspace_id: str) -> i64 needs { sql.Db } fails { sql.Error } {
+    sql"SELECT COALESCE(MAX(seq), 0) FROM sync_events WHERE workspace_id = $workspace_id"
+        .scalar<i64>()?
+}
+
+pub fn next_global_sync_seq() -> i64 needs { sql.Db } fails { sql.Error } {
+    let cur = sql"SELECT COALESCE(MAX(seq), 0) FROM sync_events".scalar<i64>()?
+    cur + 1
+}
+
+pub fn append_sync_event(ev: bloom.core.SyncEvent) needs { sql.Db } fails { sql.Error } {
+    let kind = ev.op_kind.as_code()
+    let _ = sql"""
+INSERT INTO sync_events(seq, workspace_id, op_kind, entity_id, channel_id, actor_id, client_op_id, payload_json, created_at_ms)
+VALUES(${ev.seq}, ${ev.workspace_id}, $kind, ${ev.entity_id}, ${ev.channel_id}, ${ev.actor_id}, ${ev.client_op_id}, ${ev.payload_json}, ${ev.created_at_ms})
+ON CONFLICT(seq) DO NOTHING
+""".exec()?
+}
+
+pub fn list_sync_events_after(workspace_id: str, after_seq: i64, limit: i64) -> Vec<bloom.core.SyncEvent> needs { sql.Db } fails { sql.Error } {
+    let rows = sql"""
+SELECT seq, workspace_id, op_kind, entity_id, channel_id, actor_id, client_op_id, payload_json, created_at_ms
+FROM sync_events
+WHERE workspace_id = $workspace_id AND seq > $after_seq
+ORDER BY seq ASC
+LIMIT $limit
+""".query_as<SyncEventRow>()?
+    let out: Vec<bloom.core.SyncEvent> = Vec.with_capacity(rows.len())
+    for r in rows {
+        out.push(bloom.core.SyncEvent {
+            seq: r.seq
+            workspace_id: r.workspace_id.clone()
+            op_kind: bloom.core.SyncOpKind.from_code(r.op_kind)
+            entity_id: r.entity_id.clone()
+            channel_id: r.channel_id.clone()
+            actor_id: r.actor_id.clone()
+            client_op_id: r.client_op_id.clone()
+            payload_json: r.payload_json.clone()
+            created_at_ms: r.created_at_ms
+        })
+    }
+    out
+}
+
+pub fn lookup_idempotency(workspace_id: str, client_op_id: str) -> Option<IdempotencyRecord> needs { sql.Db } fails { sql.Error } {
+    let row = sql"""
+SELECT seq, entity_id FROM idempotency_keys
+WHERE workspace_id = $workspace_id AND client_op_id = $client_op_id
+""".query_opt<IdempotencyRow>()?
+    match move row {
+        .Some(r) => .Some(IdempotencyRecord { seq: r.seq, entity_id: r.entity_id })
+        .None => .None
+    }
+}
+
+pub fn record_idempotency(workspace_id: str, client_op_id: str, seq: i64, entity_id: str) needs { sql.Db } fails { sql.Error } {
+    let _ = sql"""
+INSERT INTO idempotency_keys(workspace_id, client_op_id, seq, entity_id)
+VALUES($workspace_id, $client_op_id, $seq, $entity_id)
+ON CONFLICT(workspace_id, client_op_id) DO NOTHING
+""".exec()?
+}
+
+pub fn enqueue_outbox_op(op: bloom.core.PendingOp) needs { sql.Db } fails { sql.Error } {
+    let kind = op.op_kind.as_code()
+    let _ = sql"""
+INSERT INTO local_outbox(client_op_id, workspace_id, op_kind, channel_id, entity_id, payload_json, created_at_ms, attempts)
+VALUES(${op.client_op_id}, ${op.workspace_id}, $kind, ${op.channel_id}, ${op.entity_id}, ${op.payload_json}, ${op.created_at_ms}, ${op.attempts})
+ON CONFLICT(client_op_id) DO NOTHING
+""".exec()?
+}
+
+pub fn list_pending_ops(workspace_id: str, limit: i64) -> Vec<bloom.core.PendingOp> needs { sql.Db } fails { sql.Error } {
+    let rows = sql"""
+SELECT client_op_id, workspace_id, op_kind, channel_id, entity_id, payload_json, created_at_ms, attempts
+FROM local_outbox
+WHERE workspace_id = $workspace_id
+ORDER BY created_at_ms ASC, client_op_id ASC
+LIMIT $limit
+""".query_as<OutboxRow>()?
+    let out: Vec<bloom.core.PendingOp> = Vec.with_capacity(rows.len())
+    for r in rows {
+        out.push(bloom.core.PendingOp {
+            client_op_id: r.client_op_id.clone()
+            workspace_id: r.workspace_id.clone()
+            op_kind: bloom.core.SyncOpKind.from_code(r.op_kind)
+            channel_id: r.channel_id.clone()
+            entity_id: r.entity_id.clone()
+            payload_json: r.payload_json.clone()
+            created_at_ms: r.created_at_ms
+            attempts: r.attempts
+        })
+    }
+    out
+}
+
+pub fn ack_outbox_op(client_op_id: str) needs { sql.Db } fails { sql.Error } {
+    let _ = sql"DELETE FROM local_outbox WHERE client_op_id = $client_op_id".exec()?
+}
+
+pub fn pending_op_count(workspace_id: str) -> i64 needs { sql.Db } fails { sql.Error } {
+    sql"SELECT count(*) FROM local_outbox WHERE workspace_id = $workspace_id".scalar<i64>()?
+}
+
+pub fn get_local_cursor(workspace_id: str) -> i64 needs { sql.Db } fails { sql.Error } {
+    let v = sql"SELECT last_pulled_seq FROM local_sync_state WHERE workspace_id = $workspace_id"
+        .scalar_opt<i64>()?
+    v ?? 0
+}
+
+pub fn set_local_cursor(workspace_id: str, seq: i64, synced_at_ms: i64) needs { sql.Db } fails { sql.Error } {
+    let _ = sql"""
+INSERT INTO local_sync_state(workspace_id, last_pulled_seq, last_synced_at_ms)
+VALUES($workspace_id, $seq, $synced_at_ms)
+ON CONFLICT(workspace_id) DO UPDATE SET
+    last_pulled_seq = CASE WHEN EXCLUDED.last_pulled_seq > local_sync_state.last_pulled_seq THEN EXCLUDED.last_pulled_seq ELSE local_sync_state.last_pulled_seq END,
+    last_synced_at_ms = EXCLUDED.last_synced_at_ms
+""".exec()?
+}
+
+/// Inserts or refreshes a message in the local SQLite FTS5 index.
+pub fn index_message_fts(message_id: str, channel_id: str, body: str) needs { sql.Db } fails { sql.Error } {
+    let _ = sql"DELETE FROM messages_fts WHERE message_id = $message_id".exec()?
+    if !body.is_empty() {
+        let _ = sql"INSERT INTO messages_fts(message_id, channel_id, body) VALUES($message_id, $channel_id, $body)".exec()?
+    }
+}
+
+@derive(sql.Row)
+pub struct FtsHitRow {
+    pub message_id: str,
+    pub channel_id: str,
+    pub body: str,
+}
+
+/// Queries the SQLite FTS5 index for full-text message matches.
+pub fn search_messages_fts(fts_query: str, limit: i64) -> Vec<FtsHitRow> needs { sql.Db } fails { sql.Error } {
+    sql"""
+SELECT message_id, channel_id, body FROM messages_fts WHERE messages_fts MATCH $fts_query LIMIT $limit
+""".query_as<FtsHitRow>()?
+}

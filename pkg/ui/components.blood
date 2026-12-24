@@ -1,0 +1,326 @@
+namespace bloom.ui
+
+/// Crisp GPU-rendered vector icons drawn with `ui.canvas` strokes so every platform
+/// (Linux, macOS, Windows) shares identical geometric clarity with zero missing glyphs.
+@derive(Copy, Eq)
+pub enum IconKind {
+    Messages,
+    People,
+    Search,
+    Sun,
+    Moon,
+    Hash,
+    Lock,
+    Thread,
+    Pin,
+    Send,
+    Check,
+    Close,
+    File,
+    Shield,
+    Rocket,
+    Bolt,
+    Spark,
+    Flame,
+    Target,
+    Thumb,
+}
+
+priv fn pt(x: f32, y: f32) -> ui.canvas.Pt {
+    ui.canvas.Pt.new(x, y)
+}
+
+priv fn stroke(color: ui.Color, width: f32) -> ui.canvas.StrokeStyle {
+    ui.canvas.StrokeStyle { width, ink: color, caps: ui.CAP_ROUND }
+}
+
+/// Renders the signature Bloom geometric botanical emblem inside a squircle gradient tile.
+pub fn bloom_mark<Msg>(mut v: ui.View<Msg>, key: str, size: f32, pal: Palette) {
+    let grad = ui.Gradient {
+        from: rgb(0x6c7dffu32)
+        to: rgb(0x3a48d8u32)
+        vertical: true
+        rim_alpha: 0.22
+    }
+    let st = v.style(ui.Style {
+        corners: .Squircle
+        radius: size * 0.28
+        gradient: .Some(grad)
+        border_w: 1.0
+        border: .Some(rgba(0xffffffu32, 0.16))
+        shadow_blur: 10.0
+        shadow_dy: 3.0
+        shadow_alpha: 0.28
+    })
+    v.stack(key, ui.Box { style: st, w: .Fixed { pt: size }, h: .Fixed { pt: size }, align: .Center, justify: .Center }) { mut v =>
+        v.canvas("petal", ui.Size { w: size, h: size }) { mut c, _ =>
+            let cx = size * 0.5
+            let cy = size * 0.5
+            let r = size * 0.21
+            let w_ink = stroke(pal.accent_fg, 1.9)
+            let soft_ink = stroke(rgba(0xffffffu32, 0.72), 1.6)
+            // Four interlocking botanical arcs forming a refined Bloom rosette
+            c.arc(pt(cx, cy - r * 0.52), r, 0.0, 6.283, w_ink)
+            c.arc(pt(cx, cy + r * 0.52), r, 0.0, 6.283, soft_ink)
+            c.arc(pt(cx - r * 0.52, cy), r, 0.0, 6.283, soft_ink)
+            c.arc(pt(cx + r * 0.52, cy), r, 0.0, 6.283, w_ink)
+        }
+    }
+}
+
+/// Renders a crisp 16-20 pt geometric vector icon via `ui.canvas`.
+pub fn draw_icon<Msg>(mut v: ui.View<Msg>, key: str, kind: IconKind, size: f32, color: ui.Color) {
+    v.canvas(key, ui.Size { w: size, h: size }) { mut c, _ =>
+        let s = size / 16.0
+        let st = stroke(color, 1.45)
+        match kind {
+            .Messages => {
+                c.line(pt(3.0 * s, 3.5 * s), pt(13.0 * s, 3.5 * s), st)
+                c.line(pt(13.0 * s, 3.5 * s), pt(13.0 * s, 10.5 * s), st)
+                c.line(pt(13.0 * s, 10.5 * s), pt(7.2 * s, 10.5 * s), st)
+                c.line(pt(7.2 * s, 10.5 * s), pt(4.2 * s, 13.0 * s), st)
+                c.line(pt(4.2 * s, 13.0 * s), pt(4.2 * s, 10.5 * s), st)
+                c.line(pt(4.2 * s, 10.5 * s), pt(3.0 * s, 10.5 * s), st)
+                c.line(pt(3.0 * s, 10.5 * s), pt(3.0 * s, 3.5 * s), st)
+            }
+            .People => {
+                c.arc(pt(8.0 * s, 5.4 * s), 2.5 * s, 0.0, 6.283, st)
+                c.quad_bezier(pt(3.2 * s, 13.0 * s), pt(8.0 * s, 8.6 * s), pt(12.8 * s, 13.0 * s), st)
+            }
+            .Search => {
+                c.arc(pt(7.1 * s, 7.1 * s), 4.1 * s, 0.0, 6.283, st)
+                c.line(pt(10.2 * s, 10.2 * s), pt(13.2 * s, 13.2 * s), st)
+            }
+            .Sun => {
+                c.arc(pt(8.0 * s, 8.0 * s), 2.8 * s, 0.0, 6.283, st)
+                c.line(pt(8.0 * s, 2.2 * s), pt(8.0 * s, 3.6 * s), st)
+                c.line(pt(8.0 * s, 12.4 * s), pt(8.0 * s, 13.8 * s), st)
+                c.line(pt(2.2 * s, 8.0 * s), pt(3.6 * s, 8.0 * s), st)
+                c.line(pt(12.4 * s, 8.0 * s), pt(13.8 * s, 8.0 * s), st)
+            }
+            .Moon => {
+                c.arc(pt(8.4 * s, 8.0 * s), 4.6 * s, 0.85, 5.15, st)
+                c.quad_bezier(pt(10.8 * s, 4.1 * s), pt(7.2 * s, 8.0 * s), pt(11.3 * s, 11.4 * s), st)
+            }
+            .Hash => {
+                c.line(pt(6.2 * s, 3.0 * s), pt(4.8 * s, 13.0 * s), st)
+                c.line(pt(11.2 * s, 3.0 * s), pt(9.8 * s, 13.0 * s), st)
+                c.line(pt(3.0 * s, 6.0 * s), pt(13.2 * s, 6.0 * s), st)
+                c.line(pt(2.6 * s, 10.2 * s), pt(12.6 * s, 10.2 * s), st)
+            }
+            .Lock => {
+                c.arc(pt(8.0 * s, 6.0 * s), 2.5 * s, 3.141, 6.283, st)
+                c.line(pt(4.0 * s, 7.2 * s), pt(12.0 * s, 7.2 * s), st)
+                c.line(pt(12.0 * s, 7.2 * s), pt(12.0 * s, 13.0 * s), st)
+                c.line(pt(12.0 * s, 13.0 * s), pt(4.0 * s, 13.0 * s), st)
+                c.line(pt(4.0 * s, 13.0 * s), pt(4.0 * s, 7.2 * s), st)
+            }
+            .Thread => {
+                c.line(pt(3.0 * s, 4.5 * s), pt(13.0 * s, 4.5 * s), st)
+                c.line(pt(3.0 * s, 8.0 * s), pt(10.5 * s, 8.0 * s), st)
+                c.line(pt(3.0 * s, 11.5 * s), pt(8.5 * s, 11.5 * s), st)
+            }
+            .Pin => {
+                c.line(pt(8.0 * s, 3.0 * s), pt(8.0 * s, 13.0 * s), st)
+                c.line(pt(5.0 * s, 6.0 * s), pt(11.0 * s, 6.0 * s), st)
+            }
+            .Send => {
+                c.line(pt(2.8 * s, 8.0 * s), pt(13.2 * s, 8.0 * s), st)
+                c.line(pt(9.0 * s, 4.0 * s), pt(13.2 * s, 8.0 * s), st)
+                c.line(pt(9.0 * s, 12.0 * s), pt(13.2 * s, 8.0 * s), st)
+            }
+            .Check => {
+                c.line(pt(3.6 * s, 8.4 * s), pt(6.6 * s, 11.4 * s), st)
+                c.line(pt(6.6 * s, 11.4 * s), pt(12.6 * s, 5.0 * s), st)
+            }
+            .Close => {
+                c.line(pt(4.2 * s, 4.2 * s), pt(11.8 * s, 11.8 * s), st)
+                c.line(pt(11.8 * s, 4.2 * s), pt(4.2 * s, 11.8 * s), st)
+            }
+            .File => {
+                c.line(pt(4.2 * s, 2.8 * s), pt(9.8 * s, 2.8 * s), st)
+                c.line(pt(9.8 * s, 2.8 * s), pt(12.2 * s, 5.4 * s), st)
+                c.line(pt(12.2 * s, 5.4 * s), pt(12.2 * s, 13.2 * s), st)
+                c.line(pt(12.2 * s, 13.2 * s), pt(4.2 * s, 13.2 * s), st)
+                c.line(pt(4.2 * s, 13.2 * s), pt(4.2 * s, 2.8 * s), st)
+            }
+            .Shield => {
+                c.line(pt(8.0 * s, 2.6 * s), pt(12.6 * s, 4.6 * s), st)
+                c.line(pt(12.6 * s, 4.6 * s), pt(12.0 * s, 9.6 * s), st)
+                c.line(pt(12.0 * s, 9.6 * s), pt(8.0 * s, 13.4 * s), st)
+                c.line(pt(8.0 * s, 13.4 * s), pt(4.0 * s, 9.6 * s), st)
+                c.line(pt(4.0 * s, 9.6 * s), pt(3.4 * s, 4.6 * s), st)
+                c.line(pt(3.4 * s, 4.6 * s), pt(8.0 * s, 2.6 * s), st)
+            }
+            .Rocket => {
+                c.quad_bezier(pt(4.5 * s, 11.5 * s), pt(6.5 * s, 5.2 * s), pt(13.0 * s, 3.0 * s), st)
+                c.quad_bezier(pt(13.0 * s, 3.0 * s), pt(10.8 * s, 9.5 * s), pt(4.5 * s, 11.5 * s), st)
+                c.line(pt(3.0 * s, 13.0 * s), pt(5.4 * s, 10.6 * s), st)
+                c.arc(pt(9.3 * s, 6.7 * s), 1.1 * s, 0.0, 6.283, st)
+            }
+            .Bolt => {
+                c.line(pt(9.4 * s, 2.4 * s), pt(4.4 * s, 8.6 * s), st)
+                c.line(pt(4.4 * s, 8.6 * s), pt(8.2 * s, 8.6 * s), st)
+                c.line(pt(8.2 * s, 8.6 * s), pt(6.6 * s, 13.6 * s), st)
+                c.line(pt(6.6 * s, 13.6 * s), pt(11.6 * s, 7.4 * s), st)
+                c.line(pt(11.6 * s, 7.4 * s), pt(7.8 * s, 7.4 * s), st)
+                c.line(pt(7.8 * s, 7.4 * s), pt(9.4 * s, 2.4 * s), st)
+            }
+            .Spark => {
+                c.line(pt(8.0 * s, 2.4 * s), pt(8.0 * s, 13.6 * s), st)
+                c.line(pt(2.4 * s, 8.0 * s), pt(13.6 * s, 8.0 * s), st)
+                c.line(pt(4.4 * s, 4.4 * s), pt(11.6 * s, 11.6 * s), st)
+                c.line(pt(11.6 * s, 4.4 * s), pt(4.4 * s, 11.6 * s), st)
+            }
+            .Flame => {
+                c.quad_bezier(pt(8.0 * s, 2.4 * s), pt(13.2 * s, 7.2 * s), pt(11.6 * s, 11.4 * s), st)
+                c.quad_bezier(pt(11.6 * s, 11.4 * s), pt(8.0 * s, 14.4 * s), pt(4.4 * s, 11.4 * s), st)
+                c.quad_bezier(pt(4.4 * s, 11.4 * s), pt(3.2 * s, 7.6 * s), pt(8.0 * s, 2.4 * s), st)
+            }
+            .Target => {
+                c.arc(pt(8.0 * s, 8.0 * s), 5.2 * s, 0.0, 6.283, st)
+                c.arc(pt(8.0 * s, 8.0 * s), 2.4 * s, 0.0, 6.283, st)
+            }
+            .Thumb => {
+                c.line(pt(3.6 * s, 7.6 * s), pt(6.2 * s, 7.6 * s), st)
+                c.line(pt(6.2 * s, 7.6 * s), pt(8.2 * s, 3.2 * s), st)
+                c.line(pt(8.2 * s, 3.2 * s), pt(9.8 * s, 3.8 * s), st)
+                c.line(pt(9.8 * s, 3.8 * s), pt(9.2 * s, 6.8 * s), st)
+                c.line(pt(9.2 * s, 6.8 * s), pt(12.6 * s, 6.8 * s), st)
+                c.line(pt(12.6 * s, 6.8 * s), pt(11.8 * s, 12.6 * s), st)
+                c.line(pt(11.8 * s, 12.6 * s), pt(3.6 * s, 12.6 * s), st)
+                c.line(pt(3.6 * s, 12.6 * s), pt(3.6 * s, 7.6 * s), st)
+            }
+        }
+    }
+}
+
+/// Maps reaction keys/emojis to crisp GPU vector icons and semantic colors (zero missing glyph boxes).
+pub fn reaction_visual(emoji: str, pal: Palette) -> (IconKind, ui.Color) {
+    match emoji {
+        "🚀" | "rocket" => (.Rocket, pal.accent)
+        "⚡" | "bolt" => (.Bolt, pal.warn)
+        "✨" | "spark" | "🎨" => (.Spark, pal.accent)
+        "✅" | "check" => (.Check, pal.ok)
+        "🔥" | "flame" => (.Flame, pal.danger)
+        "🎯" | "target" => (.Target, pal.ok)
+        _ => (.Thumb, pal.accent)
+    }
+}
+
+/// 1 pt horizontal hairline separator.
+pub fn hairline_h<Msg>(mut v: ui.View<Msg>, key: str, pal: Palette) {
+    let st = v.style(ui.Style { bg: .Some(pal.border_subtle), corners: .Sharp })
+    v.rect(key, ui.Box { style: st, w: .Fill, h: .Fixed { pt: 1.0 } })
+}
+
+/// 1 pt vertical hairline separator.
+pub fn hairline_v<Msg>(mut v: ui.View<Msg>, key: str, pal: Palette) {
+    let st = v.style(ui.Style { bg: .Some(pal.border_subtle), corners: .Sharp })
+    v.rect(key, ui.Box { style: st, w: .Fixed { pt: 1.0 }, h: .Fill })
+}
+
+/// Avatar with crisp centered CJK/Latin initials and an optional presence status indicator dot.
+pub fn user_avatar<Msg>(
+    mut v: ui.View<Msg>,
+    key: str,
+    initials: str,
+    color_hex: u32,
+    size_pt: f32,
+    presence: Option<bloom.core.PresenceStatus>,
+    ring_bg: ui.Color,
+    pal: Palette,
+) {
+    let box_st = v.style(ui.Style {
+        bg: .Some(rgb(color_hex))
+        corners: .Squircle
+        radius: size_pt * 0.28
+        clip_children: true
+    })
+    v.stack(key, ui.Box { w: .Fixed { pt: size_pt }, h: .Fixed { pt: size_pt } }) { mut v =>
+        v.row("bg", ui.Box { style: box_st, w: .Fixed { pt: size_pt }, h: .Fixed { pt: size_pt }, align: .Center, justify: .Center }) { mut v =>
+            let txt_st = v.style(ui.Style {
+                font: font_centered(size_pt * 0.40, FACE_SANS_BOLD)
+                color: .Some(rgb(0xffffffu32))
+            })
+            v.text_box("init", initials, .Fill, .Hug, txt_st)
+        }
+        if presence is .Some(st_val) {
+            let dot_size = if size_pt >= 30.0 { 10.0 } else { 8.0 }
+            let dot_st = v.style(ui.Style {
+                bg: .Some(presence_color(st_val, pal))
+                border: .Some(ring_bg)
+                border_w: 1.8
+                corners: .Circle
+            })
+            v.row("dot_wrap", ui.Box { w: .Fixed { pt: size_pt }, h: .Fixed { pt: size_pt }, align: .End, justify: .End }) { mut v =>
+                v.rect("dot", ui.Box { style: dot_st, w: .Fixed { pt: dot_size }, h: .Fixed { pt: dot_size } })
+            }
+        }
+    }
+}
+
+/// Compact pill badge with tinted translucent background and crisp medium text.
+pub fn pill_badge<Msg>(mut v: ui.View<Msg>, key: str, label: str, bg: ui.Color, fg: ui.Color) {
+    let st = v.style(ui.Style {
+        bg: .Some(bg)
+        corners: .Capsule
+        pad: ui.Insets.xy(7.0, 2.5)
+    })
+    v.row(key, ui.Box { style: st, w: .Hug, h: .Hug, align: .Center }) { mut v =>
+        let t_st = v.style(ui.Style { font: font_medium(11.0), color: .Some(fg) })
+        v.text("lbl", label, t_st)
+    }
+}
+
+/// Monospace keyboard shortcut chip (e.g. `⌘K`).
+pub fn shortcut_chip<Msg>(mut v: ui.View<Msg>, key: str, label: str, pal: Palette) {
+    let st = v.style(ui.Style {
+        bg: .Some(pal.bg_canvas)
+        border: .Some(pal.border_subtle)
+        border_w: 1.0
+        radius: 5.0
+        pad: ui.Insets.xy(5.5, 2.0)
+    })
+    v.row(key, ui.Box { style: st, w: .Hug, h: .Hug, align: .Center }) { mut v =>
+        let t_st = v.style(ui.Style { font: font_mono(10.5), color: .Some(pal.text_muted) })
+        v.text("k", label, t_st)
+    }
+}
+
+/// Unread numeric pill badge (accent or danger for @mentions).
+pub fn unread_pill<Msg>(mut v: ui.View<Msg>, key: str, count: i64, is_mention: bool, pal: Palette) {
+    let bg = if is_mention { pal.danger } else { pal.accent }
+    let st = v.style(ui.Style {
+        bg: .Some(bg)
+        corners: .Capsule
+        pad: ui.Insets.xy(6.0, 1.5)
+    })
+    v.row(key, ui.Box { style: st, w: .Hug, h: .Fixed { pt: 17.0 }, align: .Center, justify: .Center }) { mut v =>
+        let t_st = v.style(ui.Style { font: font_bold(10.5), color: .Some(pal.accent_fg) })
+        v.text("n", "$count", t_st)
+    }
+}
+
+/// Renders bilingual wrapped text cleanly line-by-line with consistent line pitch.
+pub fn text_wrapped<Msg>(
+    mut v: ui.View<Msg>,
+    key: str,
+    text: str,
+    max_units: u64,
+    font: ui.Font,
+    color: ui.Color,
+    line_h: f32,
+) {
+    let lines = wrap_bilingual_lines(text, max_units)
+    let st = v.style(ui.Style { font, color: .Some(color) })
+    v.col(key, ui.Box { w: .Fill, h: .Hug, gap: 2.0 }) { mut v =>
+        for i in 0..lines.len() {
+            if lines[i].is_empty() {
+                v.spacer("sp_$i", .Fill, .Fixed { pt: line_h * 0.45 })
+            } else {
+                v.text_box("ln_$i", lines[i], .Fill, .Fixed { pt: line_h }, st)
+            }
+        }
+    }
+}

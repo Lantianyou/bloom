@@ -1,0 +1,290 @@
+namespace bloom.server
+
+priv const ROUTE_ID_HEALTH: u32 = 1u32
+priv const ROUTE_ID_AUTH_SESSION: u32 = 2u32
+priv const ROUTE_ID_BOOTSTRAP: u32 = 3u32
+priv const ROUTE_ID_CHANNEL_MESSAGES: u32 = 4u32
+priv const ROUTE_ID_SYNC_PUSH: u32 = 5u32
+priv const ROUTE_ID_SYNC_PULL: u32 = 6u32
+priv const ROUTE_ID_SEARCH: u32 = 7u32
+priv const ROUTE_ID_WS: u32 = 8u32
+
+/// Linear server runtime state borrowed by `BloomExchange` and `BloomTicker`.
+pub linear struct ServerState {
+    pub auth: AuthConfig,
+    pub hub: RealtimeHub,
+    pub ws: WsRegistry,
+}
+
+/// Creates a new `ServerState` with fresh `RealtimeHub` and `WsRegistry`.
+pub fn ServerState.new(auth: AuthConfig = AuthConfig.default()) -> ServerState {
+    ServerState {
+        auth: auth.clone(),
+        hub: RealtimeHub.new(),
+        ws: WsRegistry.new(),
+    }
+}
+
+/// Closes all open WebSocket sessions and releases `s`.
+pub fn ServerState.close(move s: ServerState) needs { std.sys.Net } {
+    let ServerState { auth: _, hub, ws } = move s
+    ws.close(hub)
+    hub.release()
+}
+
+priv fn api_error_response(status: u16, code: str, message: str) -> http.Response {
+    http.Response.json(status, bloom.protocol.ApiErrorBody { code: code.clone(), message: message.clone() })
+}
+
+priv fn domain_error_response(err: bloom.core.DomainError) -> http.Response {
+    match err {
+        .Unauthorized => api_error_response(401u16, "unauthorized", "authentication required"),
+        .Forbidden => api_error_response(403u16, "forbidden", "access denied"),
+        .NotFound { entity } => api_error_response(404u16, "not_found", "not found: $entity"),
+        .InvalidInput { message } => api_error_response(400u16, "invalid_input", message),
+        .Conflict { message } => api_error_response(409u16, "conflict", message),
+        .Internal { message } => api_error_response(500u16, "internal_error", message),
+    }
+}
+
+priv fn sql_error_response(err: sql.Error) -> http.Response {
+    api_error_response(500u16, "database_error", "database error: $err")
+}
+
+priv fn handle_ws_upgrade_request(
+    state: ServerState,
+    req: http.Request,
+) -> http.Outcome needs { std.sys.Clock } {
+    let claims: SessionClaims = try {
+        authenticate_request(state.auth, req)?
+    } catch {
+        err => return http.Outcome.Reply(domain_error_response(err)),
+    }
+
+    let upgrade_hdr = req.header("upgrade") ?? ""
+    if !upgrade_hdr.eq_ignore_ascii_case("websocket") {
+        return http.Outcome.Reply(api_error_response(400u16, "bad_upgrade", "expected Upgrade: websocket"))
+    }
+    let key = req.header("sec-websocket-key") ?? ""
+    let accept = http.websocket_accept_key(key)
+    if accept.is_empty() {
+        return http.Outcome.Reply(api_error_response(400u16, "bad_websocket_key", "invalid Sec-WebSocket-Key"))
+    }
+
+    let head: http.ResponseHead = try {
+        let h0 = http.ResponseHead.new(101u16)
+        let h1 = h0.with_header("Upgrade", "websocket")?
+        let h2 = h1.with_header("Connection", "Upgrade")?
+        h2.with_header("Sec-WebSocket-Accept", accept)?
+    } catch {
+        _ => return http.Outcome.Reply(api_error_response(500u16, "upgrade_header_error", "failed to construct 101 response")),
+    }
+
+    let ws_id = match query_param(req, "workspace_id") {
+        .Some(w) => if w.trim().is_empty() { claims.workspace_id.clone() } else { w.trim() },
+        .None => claims.workspace_id.clone(),
+    }
+    let after_seq = query_param_i64(req, "after_seq", 0)
+    let flight = state.ws.register_upgrade(WsAuthContext {
+        user_id: claims.sub,
+        workspace_id: ws_id,
+        after_seq,
+    })
+    http.Outcome.Upgrade { head: move head, flight }
+}
+
+priv fn handle_rest_request(
+    state: ServerState,
+    req: http.Request,
+) -> http.Response needs { sql.Db, std.sys.Clock, std.sys.Net } {
+    match req.route_id() {
+        1u32 => http.Response.json(200u16, handle_health()),
+        2u32 => {
+            let body: bloom.protocol.AuthSessionRequest = try {
+                req.json<bloom.protocol.AuthSessionRequest>()?
+            } catch {
+                http.Answered { answer } => return move answer,
+            }
+            try {
+                let res = handle_auth_session(state.auth, body)?
+                http.Response.json(200u16, res)
+            } catch {
+                bloom.core.DomainError.Unauthorized => domain_error_response(.Unauthorized),
+                bloom.core.DomainError.Forbidden => domain_error_response(.Forbidden),
+                bloom.core.DomainError.NotFound { entity } => domain_error_response(.NotFound { entity }),
+                bloom.core.DomainError.InvalidInput { message } => domain_error_response(.InvalidInput { message }),
+                bloom.core.DomainError.Conflict { message } => domain_error_response(.Conflict { message }),
+                bloom.core.DomainError.Internal { message } => domain_error_response(.Internal { message }),
+                err => sql_error_response(err),
+            }
+        },
+        3u32 => {
+            let claims: SessionClaims = try {
+                authenticate_request(state.auth, req)?
+            } catch {
+                err => return domain_error_response(err),
+            }
+            let ws_id = req.param(0u64) ?? ""
+            if ws_id.is_empty() {
+                return api_error_response(400u16, "invalid_input", "missing workspace_id")
+            }
+            try {
+                let res = handle_bootstrap(ws_id, claims.sub)?
+                http.Response.json(200u16, res)
+            } catch {
+                bloom.core.DomainError.Unauthorized => domain_error_response(.Unauthorized),
+                bloom.core.DomainError.Forbidden => domain_error_response(.Forbidden),
+                bloom.core.DomainError.NotFound { entity } => domain_error_response(.NotFound { entity }),
+                bloom.core.DomainError.InvalidInput { message } => domain_error_response(.InvalidInput { message }),
+                bloom.core.DomainError.Conflict { message } => domain_error_response(.Conflict { message }),
+                bloom.core.DomainError.Internal { message } => domain_error_response(.Internal { message }),
+                err => sql_error_response(err),
+            }
+        },
+        4u32 => {
+            let claims: SessionClaims = try {
+                authenticate_request(state.auth, req)?
+            } catch {
+                err => return domain_error_response(err),
+            }
+            let channel_id = req.param(0u64) ?? ""
+            if channel_id.is_empty() {
+                return api_error_response(400u16, "invalid_input", "missing channel_id")
+            }
+            let limit = query_param_i64(req, "limit", 100)
+            try {
+                let msgs = handle_channel_messages(channel_id, claims.sub, limit)?
+                http.Response.json(200u16, msgs)
+            } catch {
+                err => sql_error_response(err),
+            }
+        },
+        5u32 => {
+            let claims: SessionClaims = try {
+                authenticate_request(state.auth, req)?
+            } catch {
+                err => return domain_error_response(err),
+            }
+            let body: bloom.protocol.SyncPushRequest = try {
+                req.json<bloom.protocol.SyncPushRequest>()?
+            } catch {
+                http.Answered { answer } => return move answer,
+            }
+            let res: http.Response = try {
+                let out = handle_sync_push(body, claims.sub, state.hub)?
+                http.Response.json(200u16, out)
+            } catch {
+                bloom.core.DomainError.Unauthorized => domain_error_response(.Unauthorized),
+                bloom.core.DomainError.Forbidden => domain_error_response(.Forbidden),
+                bloom.core.DomainError.NotFound { entity } => domain_error_response(.NotFound { entity }),
+                bloom.core.DomainError.InvalidInput { message } => domain_error_response(.InvalidInput { message }),
+                bloom.core.DomainError.Conflict { message } => domain_error_response(.Conflict { message }),
+                bloom.core.DomainError.Internal { message } => domain_error_response(.Internal { message }),
+                err => sql_error_response(err),
+            }
+            // Immediately deliver any newly broadcast events to connected WebSockets.
+            let _ = state.ws.pump(state.hub)
+            move res
+        },
+        6u32 => {
+            let claims: SessionClaims = try {
+                authenticate_request(state.auth, req)?
+            } catch {
+                err => return domain_error_response(err),
+            }
+            let ws_id = match query_param(req, "workspace_id") {
+                .Some(w) => if w.trim().is_empty() { claims.workspace_id.clone() } else { w.trim() },
+                .None => claims.workspace_id.clone(),
+            }
+            let after_seq = query_param_i64(req, "after_seq", 0)
+            let limit = query_param_i64(req, "limit", 100)
+            try {
+                let out = handle_sync_pull(ws_id, after_seq, limit)?
+                http.Response.json(200u16, out)
+            } catch {
+                err => sql_error_response(err),
+            }
+        },
+        7u32 => {
+            let claims: SessionClaims = try {
+                authenticate_request(state.auth, req)?
+            } catch {
+                err => return domain_error_response(err),
+            }
+            let ws_id = match query_param(req, "workspace_id") {
+                .Some(w) => if w.trim().is_empty() { claims.workspace_id.clone() } else { w.trim() },
+                .None => claims.workspace_id.clone(),
+            }
+            let q = query_param(req, "q") ?? ""
+            let limit = query_param_i64(req, "limit", 50)
+            try {
+                let out = handle_search(ws_id, q, limit)?
+                http.Response.json(200u16, out)
+            } catch {
+                err => sql_error_response(err),
+            }
+        },
+        _ => api_error_response(404u16, "not_found", "route not found"),
+    }
+}
+
+/// Unified `http.Exchange` serving all Bloom REST endpoints and RFC 6455 `/ws/v1` WebSocket upgrades.
+pub layer BloomExchange(state: ServerState): http.Exchange needs { sql.Db, std.sys.Clock, std.sys.Net } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add(http.Method.Get, bloom.protocol.ROUTE_HEALTH, ROUTE_ID_HEALTH)?
+        b.add(http.Method.Post, bloom.protocol.ROUTE_AUTH_SESSION, ROUTE_ID_AUTH_SESSION)?
+        b.add(http.Method.Get, bloom.protocol.ROUTE_BOOTSTRAP, ROUTE_ID_BOOTSTRAP)?
+        b.add(http.Method.Get, bloom.protocol.ROUTE_CHANNEL_MESSAGES, ROUTE_ID_CHANNEL_MESSAGES)?
+        b.add(http.Method.Post, bloom.protocol.ROUTE_SYNC_PUSH, ROUTE_ID_SYNC_PUSH)?
+        b.add(http.Method.Get, bloom.protocol.ROUTE_SYNC_PULL, ROUTE_ID_SYNC_PULL)?
+        b.add(http.Method.Get, bloom.protocol.ROUTE_SEARCH, ROUTE_ID_SEARCH)?
+        b.add(http.Method.Get, bloom.protocol.ROUTE_WS, ROUTE_ID_WS)?
+    }
+
+    fn handle(_meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
+        if http.unmatched_response(req) is .Some(res) {
+            return http.Outcome.Reply(move res)
+        }
+        if req.route_id() == ROUTE_ID_WS {
+            return handle_ws_upgrade_request(state, req)
+        }
+        http.Outcome.Reply(handle_rest_request(state, req))
+    }
+
+    fn on_send(_meta: http.RequestMeta, mut head: http.ResponseHead) {
+        let _ = try head.headers.set("X-Bloom-Server", SERVER_VERSION)
+    }
+
+    fn on_upgrade(
+        _meta: http.RequestMeta,
+        flight: http.FlightId,
+        move detached: http.DetachedConn,
+    ) -> Option<http.DetachedConn> {
+        state.ws.accept_upgrade(flight, move detached, state.hub)
+    }
+}
+
+/// Reactor ticker driving non-blocking RFC 6455 WebSocket sessions alongside HTTP traffic.
+pub layer BloomTicker(state: ServerState): http.Ticker needs { sql.Db, std.sys.Clock, std.sys.Net } {
+    fn on_tick(_now_ms: u64) -> http.TickAction {
+        let _ = state.ws.pump(state.hub)
+        http.TickAction.Continue
+    }
+}
+
+/// Runs `srv` with `BloomExchange` and `BloomTicker` wired to `state` until `watcher` fires.
+pub fn serve_bloom_on_signals(
+    state: ServerState,
+    move srv: http.BoundServer,
+    watcher: std.sys.SignalWatcher,
+) needs { sql.Db, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Signals } fails { std.sys.IoError, http.RouteConflict } {
+    provide {
+        BloomExchange(state),
+        BloomTicker(state),
+        http.SseHub.None,
+        http.WorkerLane.None,
+        http.PipeLane.None,
+    } {
+        srv.run_on_signals(watcher)?
+    }
+}

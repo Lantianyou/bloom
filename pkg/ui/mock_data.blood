@@ -1,0 +1,467 @@
+namespace bloom.ui
+
+/// Builds a rich, realistic bilingual (Chinese + English) Enterprise IM workspace fixture for Bloom Studio.
+pub fn sample_workspace_state(theme: ui.tokens.Theme) -> AppState {
+    let ws = bloom.core.Workspace {
+        id: "ws_bloom"
+        slug: "bloom-studio"
+        name: "Bloom Studio"
+        icon_text: "B"
+        created_at_ms: 1796000000000
+    }
+
+    let users: Vec<bloom.core.User> = [
+        bloom.core.User {
+            id: "u_mei"
+            workspace_id: "ws_bloom"
+            handle: "mei"
+            display_name: "林梅 Mei Lin"
+            title: "Staff Systems Engineer"
+            avatar_initials: "林"
+            avatar_color: 0x5b6cf9u32
+            presence: .Online
+            status_text: "Shipping Blood 0.0.22 local-first IM sync"
+        },
+        bloom.core.User {
+            id: "u_yuan"
+            workspace_id: "ws_bloom"
+            handle: "yuan"
+            display_name: "周远 Yuan Zhou"
+            title: "Head of Design"
+            avatar_initials: "周"
+            avatar_color: 0x0d9488u32
+            presence: .Online
+            status_text: "Polishing Bloom IM Dark & Light typography"
+        },
+        bloom.core.User {
+            id: "u_elena"
+            workspace_id: "ws_bloom"
+            handle: "elena"
+            display_name: "Elena Vance"
+            title: "Principal Backend Architect"
+            avatar_initials: "EV"
+            avatar_color: 0x7c3aedu32
+            presence: .InMeeting
+            status_text: "PostgreSQL 18 failover & connection pool review"
+        },
+        bloom.core.User {
+            id: "u_siyuan"
+            workspace_id: "ws_bloom"
+            handle: "siyuan"
+            display_name: "陈思远 Siyuan"
+            title: "GPU & Native UI Lead"
+            avatar_initials: "陈"
+            avatar_color: 0xd97706u32
+            presence: .Online
+            status_text: "Vulkan glyph atlas & CJK line wrapping"
+        },
+        bloom.core.User {
+            id: "u_wan"
+            workspace_id: "ws_bloom"
+            handle: "wan"
+            display_name: "苏晚 Wan Su"
+            title: "Product Lead"
+            avatar_initials: "苏"
+            avatar_color: 0xdb2777u32
+            presence: .Away
+            status_text: "Open-source launch checklist"
+        },
+        bloom.core.User {
+            id: "u_kenji"
+            workspace_id: "ws_bloom"
+            handle: "kenji"
+            display_name: "Kenji Sato"
+            title: "Infrastructure Engineer"
+            avatar_initials: "KS"
+            avatar_color: 0x2563ebu32
+            presence: .Online
+            status_text: "RFC 6455 WebSocket edge gateway"
+        },
+    ]
+
+    let channels: Vec<bloom.core.Channel> = [
+        bloom.core.Channel {
+            id: "ch_arch"
+            workspace_id: "ws_bloom"
+            section: "STARRED"
+            name: "core-architecture"
+            topic: "Blood local-first sync, SQLite WAL & PostgreSQL 18 parity"
+            kind: .Public
+            unread_count: 0
+            mention_count: 0
+            member_count: 18
+            is_starred: true
+            is_muted: false
+            last_seq: 48
+            peer_user_id: ""
+        },
+        bloom.core.Channel {
+            id: "ch_design"
+            workspace_id: "ws_bloom"
+            section: "STARRED"
+            name: "bloom-design"
+            topic: "视觉语言、中英文混排与 Dark/Light 色彩体系评审"
+            kind: .Public
+            unread_count: 3
+            mention_count: 1
+            member_count: 12
+            is_starred: true
+            is_muted: false
+            last_seq: 46
+            peer_user_id: ""
+        },
+        bloom.core.Channel {
+            id: "ch_release"
+            workspace_id: "ws_bloom"
+            section: "CHANNELS"
+            name: "release-v2"
+            topic: "Bloom Enterprise IM open-source GA checklist & rollout gates"
+            kind: .Private
+            unread_count: 2
+            mention_count: 0
+            member_count: 9
+            is_starred: false
+            is_muted: false
+            last_seq: 44
+            peer_user_id: ""
+        },
+        bloom.core.Channel {
+            id: "ch_general"
+            workspace_id: "ws_bloom"
+            section: "CHANNELS"
+            name: "announcements"
+            topic: "Company-wide engineering updates and release milestones"
+            kind: .Public
+            unread_count: 0
+            mention_count: 0
+            member_count: 42
+            is_starred: false
+            is_muted: false
+            last_seq: 39
+            peer_user_id: ""
+        },
+        bloom.core.Channel {
+            id: "ch_infra"
+            workspace_id: "ws_bloom"
+            section: "CHANNELS"
+            name: "ws-gateway-ops"
+            topic: "RFC 6455 fan-out latency & PostgreSQL connection pooling"
+            kind: .Private
+            unread_count: 5
+            mention_count: 0
+            member_count: 7
+            is_starred: false
+            is_muted: false
+            last_seq: 47
+            peer_user_id: ""
+        },
+        bloom.core.Channel {
+            id: "dm_yuan"
+            workspace_id: "ws_bloom"
+            section: "DIRECT MESSAGES"
+            name: "周远 Yuan Zhou"
+            topic: "Direct message"
+            kind: .Direct
+            unread_count: 1
+            mention_count: 1
+            member_count: 2
+            is_starred: false
+            is_muted: false
+            last_seq: 45
+            peer_user_id: "u_yuan"
+        },
+        bloom.core.Channel {
+            id: "dm_elena"
+            workspace_id: "ws_bloom"
+            section: "DIRECT MESSAGES"
+            name: "Elena Vance"
+            topic: "Direct message"
+            kind: .Direct
+            unread_count: 0
+            mention_count: 0
+            member_count: 2
+            is_starred: false
+            is_muted: false
+            last_seq: 41
+            peer_user_id: "u_elena"
+        },
+        bloom.core.Channel {
+            id: "dm_siyuan"
+            workspace_id: "ws_bloom"
+            section: "DIRECT MESSAGES"
+            name: "陈思远 Siyuan"
+            topic: "Direct message"
+            kind: .Direct
+            unread_count: 0
+            mention_count: 0
+            member_count: 2
+            is_starred: false
+            is_muted: false
+            last_seq: 38
+            peer_user_id: "u_siyuan"
+        },
+    ]
+
+    let messages: Vec<bloom.core.Message> = [
+        bloom.core.Message {
+            id: "m_1"
+            workspace_id: "ws_bloom"
+            channel_id: "ch_arch"
+            sender_id: "u_elena"
+            thread_root_id: ""
+            kind: .Text
+            body: "PostgreSQL 18 和本地 SQLite (`bsqlite`) 现在已经完全共用 `bloom.storage` 同一套 `needs { sql.Db }` 仓库层。单测在内存 SQLite 下 0.4s 全部通过，服务端切 `sql.pg.Pooled` 零改动。"
+            code_snippet: "provide { sql.pg.Pooled(pool), BloomApi } {\n    http.serve_exchange(8080)?\n}"
+            attachment_name: ""
+            attachment_meta: ""
+            created_at_ms: 1798074600000
+            edited_at_ms: 0
+            is_deleted: false
+            is_pinned: true
+            seq: 40
+            client_op_id: "op_40"
+            reply_count: 3
+            reactions: [
+                bloom.core.ReactionGroup { emoji: "🚀", count: 5, reacted_by_me: true },
+                bloom.core.ReactionGroup { emoji: "⚡", count: 3, reacted_by_me: false },
+            ]
+        },
+        bloom.core.Message {
+            id: "m_2"
+            workspace_id: "ws_bloom"
+            channel_id: "ch_arch"
+            sender_id: "u_yuan"
+            thread_root_id: ""
+            kind: .FileCard
+            body: "更新了 Bloom Enterprise IM 视觉规范——收紧了侧栏信息密度，重新校准了 Dark / Light 双模式表面层级与中英文混排基线，请 @mei 和 @siyuan 过目。"
+            code_snippet: ""
+            attachment_name: "Bloom_IM_Visual_Spec_v2.4.fig"
+            attachment_meta: "Figma Design System · 4.8 MB · Updated 12m ago"
+            created_at_ms: 1798076400000
+            edited_at_ms: 0
+            is_deleted: false
+            is_pinned: false
+            seq: 42
+            client_op_id: "op_42"
+            reply_count: 0
+            reactions: [
+                bloom.core.ReactionGroup { emoji: "✨", count: 4, reacted_by_me: true },
+                bloom.core.ReactionGroup { emoji: "👍", count: 2, reacted_by_me: false },
+            ]
+        },
+        bloom.core.Message {
+            id: "m_3"
+            workspace_id: "ws_bloom"
+            channel_id: "ch_arch"
+            sender_id: "u_kenji"
+            thread_root_id: ""
+            kind: .ApprovalCard
+            body: "生产环境 WebSocket 网关灰度发布已通过全部性能与安全门禁：单核 12k 并发连接 P99 广播延迟 1.8 ms，零堆分配热路径校验通过。"
+            code_snippet: ""
+            attachment_name: "Release Gate · bloom-server v0.4.2"
+            attachment_meta: "Approved by Elena Vance & Mei Lin · Rollout 100%"
+            created_at_ms: 1798077800000
+            edited_at_ms: 0
+            is_deleted: false
+            is_pinned: true
+            seq: 45
+            client_op_id: "op_45"
+            reply_count: 1
+            reactions: [
+                bloom.core.ReactionGroup { emoji: "✅", count: 4, reacted_by_me: false },
+            ]
+        },
+        bloom.core.Message {
+            id: "m_4"
+            workspace_id: "ws_bloom"
+            channel_id: "ch_arch"
+            sender_id: "u_siyuan"
+            thread_root_id: ""
+            kind: .Text
+            body: "Wayland + wgpu-native v29 渲染管线已注册多字重 `Noto Sans CJK SC` 字体槽位，GPU 离线截图验证已纳入 CI，中英文混排清晰度和 macOS Retina 持平。"
+            code_snippet: ""
+            attachment_name: ""
+            attachment_meta: ""
+            created_at_ms: 1798078900000
+            edited_at_ms: 0
+            is_deleted: false
+            is_pinned: false
+            seq: 48
+            client_op_id: "op_48"
+            reply_count: 0
+            reactions: [
+                bloom.core.ReactionGroup { emoji: "🔥", count: 3, reacted_by_me: true },
+            ]
+        },
+        // Thread replies on m_1
+        bloom.core.Message {
+            id: "m_1_r1"
+            workspace_id: "ws_bloom"
+            channel_id: "ch_arch"
+            sender_id: "u_mei"
+            thread_root_id: "m_1"
+            kind: .Text
+            body: "太干净了！本地 `local_outbox` 的 `client_op_id` 幂等去重也在 PG 18 上验证过了，断网重连后连续重放不会产生重复消息。"
+            code_snippet: ""
+            attachment_name: ""
+            attachment_meta: ""
+            created_at_ms: 1798075000000
+            edited_at_ms: 0
+            is_deleted: false
+            is_pinned: false
+            seq: 41
+            client_op_id: "op_41"
+            reply_count: 0
+            reactions: [
+                bloom.core.ReactionGroup { emoji: "👍", count: 2, reacted_by_me: false },
+            ]
+        },
+        bloom.core.Message {
+            id: "m_1_r2"
+            workspace_id: "ws_bloom"
+            channel_id: "ch_arch"
+            sender_id: "u_kenji"
+            thread_root_id: "m_1"
+            kind: .Text
+            body: "WebSocket `Subscribe { after_seq }` 会在握手后自动补发增量事件，客户端重启零丢帧。"
+            code_snippet: ""
+            attachment_name: ""
+            attachment_meta: ""
+            created_at_ms: 1798075400000
+            edited_at_ms: 0
+            is_deleted: false
+            is_pinned: false
+            seq: 43
+            client_op_id: "op_43"
+            reply_count: 0
+            reactions: []
+        },
+        bloom.core.Message {
+            id: "m_1_r3"
+            workspace_id: "ws_bloom"
+            channel_id: "ch_arch"
+            sender_id: "u_elena"
+            thread_root_id: "m_1"
+            kind: .Text
+            body: "Confirmed — FTS5 stays strictly in `local_migrations()` while `server_migrations()` stays 100% SQLite + Postgres portable."
+            code_snippet: ""
+            attachment_name: ""
+            attachment_meta: ""
+            created_at_ms: 1798075800000
+            edited_at_ms: 0
+            is_deleted: false
+            is_pinned: false
+            seq: 44
+            client_op_id: "op_44"
+            reply_count: 0
+            reactions: [
+                bloom.core.ReactionGroup { emoji: "🎯", count: 2, reacted_by_me: true },
+            ]
+        },
+        // Thread reply on m_3
+        bloom.core.Message {
+            id: "m_3_r1"
+            workspace_id: "ws_bloom"
+            channel_id: "ch_arch"
+            sender_id: "u_mei"
+            thread_root_id: "m_3"
+            kind: .Text
+            body: "Graceful SIGTERM drain confirmed — active clients reconnect cleanly with `after_seq` and zero dropped frames."
+            code_snippet: ""
+            attachment_name: ""
+            attachment_meta: ""
+            created_at_ms: 1798078100000
+            edited_at_ms: 0
+            is_deleted: false
+            is_pinned: false
+            seq: 46
+            client_op_id: "op_46r"
+            reply_count: 0
+            reactions: []
+        },
+        // Messages in #bloom-design
+        bloom.core.Message {
+            id: "m_d1"
+            workspace_id: "ws_bloom"
+            channel_id: "ch_design"
+            sender_id: "u_yuan"
+            thread_root_id: ""
+            kind: .Text
+            body: "我们在 Light Mode 下将画布保持纯白 `#FFFFFF`，侧栏使用极浅冷灰 `#F4F6FB`，左轨 `#EAEEF6`，三层明度阶梯让阅读焦点始终落在对话内容上。"
+            code_snippet: ""
+            attachment_name: ""
+            attachment_meta: ""
+            created_at_ms: 1798077000000
+            edited_at_ms: 0
+            is_deleted: false
+            is_pinned: true
+            seq: 46
+            client_op_id: "op_46"
+            reply_count: 1
+            reactions: [
+                bloom.core.ReactionGroup { emoji: "✨", count: 4, reacted_by_me: true },
+            ]
+        },
+        bloom.core.Message {
+            id: "m_d1_r1"
+            workspace_id: "ws_bloom"
+            channel_id: "ch_design"
+            sender_id: "u_siyuan"
+            thread_root_id: "m_d1"
+            kind: .Text
+            body: "矢量反应胶囊和中文避头尾换行都已合入，Dark 和 Light 两版截图对比度全部达到 WCAG AA+。"
+            code_snippet: ""
+            attachment_name: ""
+            attachment_meta: ""
+            created_at_ms: 1798077500000
+            edited_at_ms: 0
+            is_deleted: false
+            is_pinned: false
+            seq: 47
+            client_op_id: "op_47"
+            reply_count: 0
+            reactions: []
+        },
+        // Messages in DM with Yuan
+        bloom.core.Message {
+            id: "m_dm1"
+            workspace_id: "ws_bloom"
+            channel_id: "dm_yuan"
+            sender_id: "u_yuan"
+            thread_root_id: ""
+            kind: .Text
+            body: "下午 3 点我们一起看下 Dark / Light 两版开源首页截图？重点检查 Command Palette 阴影层次和线程抽屉间距。"
+            code_snippet: ""
+            attachment_name: ""
+            attachment_meta: ""
+            created_at_ms: 1798078400000
+            edited_at_ms: 0
+            is_deleted: false
+            is_pinned: false
+            seq: 45
+            client_op_id: "op_45d"
+            reply_count: 0
+            reactions: []
+        },
+    ]
+
+    AppState {
+        theme
+        active_tab: .Chat
+        workspace: ws
+        current_user_id: "u_mei"
+        users
+        channels
+        messages
+        selected_channel_id: "ch_arch"
+        right_panel: .Thread { message_id: "m_1" }
+        palette_open: false
+        palette_query: ""
+        composer_draft: ""
+        thread_draft: ""
+        sync_indicator: .Synced
+        head_seq: 48
+        next_local_seq: 100
+        pending_intents: []
+    }
+}

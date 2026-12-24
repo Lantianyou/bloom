@@ -1,0 +1,41 @@
+namespace bloom.core
+
+test "presence and channel kind codes round-trip" {
+    assert PresenceStatus.from_code(PresenceStatus.Online.as_code()) == .Online
+    assert PresenceStatus.from_code(PresenceStatus.InMeeting.as_code()) == .InMeeting
+    assert PresenceStatus.from_code(PresenceStatus.DoNotDisturb.as_code()) == .DoNotDisturb
+    assert ChannelKind.from_code(ChannelKind.Private.as_code()) == .Private
+    assert ChannelKind.from_code(ChannelKind.GroupDirect.as_code()) == .GroupDirect
+    assert SyncOpKind.from_code(SyncOpKind.ToggleReaction.as_code()) == .ToggleReaction
+}
+
+test "rich text parser handles mentions, channels, inline code, and mixed CJK" {
+    let spans = parse_rich_spans("请 @lin_wei 检查 `sql.tx_write` 并同步到 #release-v2 频道")
+    assert spans.len() == 7
+    assert spans[0] == RichSpan { kind: .Plain, text: "请 " }
+    assert spans[1] == RichSpan { kind: .Mention, text: "@lin_wei" }
+    assert spans[2] == RichSpan { kind: .Plain, text: " 检查 " }
+    assert spans[3] == RichSpan { kind: .Code, text: "sql.tx_write" }
+    assert spans[4] == RichSpan { kind: .Plain, text: " 并同步到 " }
+    assert spans[5] == RichSpan { kind: .ChannelRef, text: "#release-v2" }
+    assert spans[6] == RichSpan { kind: .Plain, text: " 频道" }
+}
+
+test "validate_message_body trims and rejects empty bodies" {
+    let ok = validate_message_body("  hello 团队  ")?
+    assert ok == "hello 团队"
+    let failed = try {
+        let _ = validate_message_body("   \n\t ")?
+        false
+    } catch {
+        DomainError.InvalidInput { .. } => true
+        _ => false
+    }
+    assert failed
+}
+
+test "format_time_hm formats UTC+8 timestamps cleanly" {
+    // 2026-12-24 02:05:00 UTC -> 10:05 UTC+8
+    let ts: i64 = 1798077900000
+    assert format_time_hm(ts, 480) == "10:05"
+}

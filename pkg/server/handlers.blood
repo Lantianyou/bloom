@@ -1,0 +1,399 @@
+namespace bloom.server
+
+/// Clamps list/pull/search page sizes to `[1, 500]`.
+priv fn clamp_limit(limit: i64, default_limit: i64) -> i64 {
+    let v = if limit <= 0 { default_limit } else { limit }
+    if v > 500 { 500 } else { v }
+}
+
+/// Returns the active SQL dialect label for `/healthz`.
+pub fn handle_health() -> bloom.protocol.HealthResponse needs { sql.Db } {
+    let dialect_name: str = match sql.Db.dialect() {
+        .Postgres => "postgres",
+        .Sqlite => "sqlite",
+        _ => "other",
+    }
+    bloom.protocol.HealthResponse {
+        status: "ok",
+        service: "bloom-server",
+        dialect: dialect_name,
+    }
+}
+
+/// Creates or loads a workspace user by handle and issues an HS256 JWT session.
+pub fn handle_auth_session(
+    cfg: AuthConfig,
+    req: bloom.protocol.AuthSessionRequest,
+) -> bloom.protocol.AuthSessionResponse needs { sql.Db, std.sys.Clock } fails { bloom.core.DomainError, sql.Error } {
+    let ws_id = if req.workspace_id.trim().is_empty() {
+        DEMO_WORKSPACE_ID
+    } else {
+        req.workspace_id.trim()
+    }
+    let handle = req.user_handle.trim()
+    if handle.is_empty() {
+        fail bloom.core.DomainError.InvalidInput { message: "user_handle cannot be empty" }
+    }
+    if bloom.storage.get_workspace(ws_id)? is .None {
+        fail bloom.core.DomainError.NotFound { entity: "workspace" }
+    }
+
+    let user: bloom.core.User = match bloom.storage.find_user_by_handle(ws_id, handle)? {
+        .Some(existing) => existing,
+        .None => {
+            let display = if req.display_name.trim().is_empty() {
+                handle.clone()
+            } else {
+                req.display_name.trim()
+            }
+            let initials = compute_initials(display)
+            let created = bloom.core.User {
+                id: "u_$handle",
+                workspace_id: ws_id.clone(),
+                handle: handle.clone(),
+                display_name: display,
+                title: "Workspace Member",
+                avatar_initials: initials,
+                avatar_color: 0x4f6bedu32,
+                presence: .Online,
+                status_text: "Active",
+            }
+            bloom.storage.upsert_user(created.clone())?
+            created
+        },
+    }
+
+    let (token, expires_at_s) = issue_session_token(cfg, user.id, ws_id, user.handle, wall_now_s())?
+    bloom.protocol.AuthSessionResponse {
+        token,
+        user_id: user.id,
+        workspace_id: ws_id,
+        expires_at_s,
+    }
+}
+
+priv fn compute_initials(name: str) -> str {
+    let trimmed = name.trim()
+    if trimmed.is_empty() {
+        return "U"
+    }
+    let b = trimmed.byte(0u64)
+    if b >= 97u8 && b <= 122u8 {
+        let up: [u8; 1] = [b - 32u8]
+        return std.bytes.to_str(up) ?? "U"
+    }
+    if b >= 65u8 && b <= 90u8 {
+        let ch: [u8; 1] = [b]
+        return std.bytes.to_str(ch) ?? "U"
+    }
+    "B"
+}
+
+/// Loads the full IM workspace snapshot (users, channels, messages, head_seq).
+pub fn handle_bootstrap(
+    workspace_id: str,
+    current_user_id: str,
+) -> bloom.protocol.WorkspaceBootstrapResponse needs { sql.Db } fails { bloom.core.DomainError, sql.Error } {
+    let .Some(workspace) = bloom.storage.get_workspace(workspace_id)? else {
+        fail bloom.core.DomainError.NotFound { entity: "workspace" }
+    }
+    let users = bloom.storage.list_users(workspace_id)?
+    let channels = bloom.storage.list_channels(workspace_id, current_user_id)?
+    let messages = bloom.storage.list_workspace_messages(workspace_id, current_user_id)?
+    let head_seq = bloom.storage.head_sync_seq(workspace_id)?
+    bloom.protocol.WorkspaceBootstrapResponse {
+        workspace,
+        current_user_id: current_user_id.clone(),
+        users,
+        channels,
+        messages,
+        head_seq,
+    }
+}
+
+/// Lists non-deleted messages in `channel_id` hydrated with reactions and thread reply counts.
+pub fn handle_channel_messages(
+    channel_id: str,
+    current_user_id: str,
+    limit: i64,
+) -> Vec<bloom.core.Message> needs { sql.Db } fails { sql.Error } {
+    let clamped = clamp_limit(limit, 100)
+    bloom.storage.list_channel_messages(channel_id, current_user_id, clamped)?
+}
+
+/// Executes a single idempotent sync operation inside an active SQL transaction.
+/// Returns `(ack, Some(event))` when newly applied, or `(ack, None)` when deduplicated.
+priv fn apply_sync_op_in_tx(
+    workspace_id: str,
+    actor_id: str,
+    op: bloom.core.PendingOp,
+    now_ms: i64,
+) -> (bloom.protocol.SyncPushAck, Option<bloom.core.SyncEvent>) needs { sql.Db } fails { bloom.core.DomainError, sql.Error } {
+    let op_id = op.client_op_id.trim()
+    if op_id.is_empty() {
+        fail bloom.core.DomainError.InvalidInput { message: "client_op_id cannot be empty" }
+    }
+
+    if bloom.storage.lookup_idempotency(workspace_id, op_id)? is .Some(rec) {
+        let ack = bloom.protocol.SyncPushAck {
+            client_op_id: op_id,
+            seq: rec.seq,
+            entity_id: rec.entity_id,
+            deduplicated: true,
+        }
+        return (ack, .None)
+    }
+
+    let seq = bloom.storage.next_global_sync_seq()?
+    let entity_id: str = op.entity_id.clone()
+    let channel_id: str = op.channel_id.clone()
+
+    match op.op_kind {
+        .SendMessage => {
+            let p: bloom.protocol.SendMessagePayload = try {
+                std.json.decode<bloom.protocol.SendMessagePayload>(op.payload_json)?
+            } catch {
+                _ => fail bloom.core.DomainError.InvalidInput { message: "invalid SendMessagePayload JSON" }
+            }
+            let body = bloom.core.validate_message_body(p.body)?
+            let target_channel = if !p.channel_id.trim().is_empty() {
+                p.channel_id.trim()
+            } else {
+                channel_id.trim()
+            }
+            if target_channel.is_empty() {
+                fail bloom.core.DomainError.InvalidInput { message: "channel_id cannot be empty" }
+            }
+            let msg_id = if !p.message_id.trim().is_empty() {
+                p.message_id.trim()
+            } else if !entity_id.trim().is_empty() {
+                entity_id.trim()
+            } else {
+                "msg_$seq"
+            }
+            bloom.storage.upsert_message(bloom.core.Message {
+                id: msg_id.clone(),
+                workspace_id: workspace_id.clone(),
+                channel_id: target_channel.clone(),
+                sender_id: actor_id.clone(),
+                thread_root_id: p.thread_root_id.clone(),
+                kind: p.kind,
+                body,
+                code_snippet: p.code_snippet.clone(),
+                attachment_name: p.attachment_name.clone(),
+                attachment_meta: p.attachment_meta.clone(),
+                created_at_ms: now_ms,
+                edited_at_ms: 0,
+                is_deleted: false,
+                is_pinned: false,
+                seq,
+                client_op_id: op_id.clone(),
+                reply_count: 0,
+                reactions: [],
+            })?
+            entity_id = msg_id
+            channel_id = target_channel
+        },
+        .EditMessage => {
+            let p: bloom.protocol.EditMessagePayload = try {
+                std.json.decode<bloom.protocol.EditMessagePayload>(op.payload_json)?
+            } catch {
+                _ => fail bloom.core.DomainError.InvalidInput { message: "invalid EditMessagePayload JSON" }
+            }
+            let body = bloom.core.validate_message_body(p.body)?
+            if p.message_id.trim().is_empty() {
+                fail bloom.core.DomainError.InvalidInput { message: "message_id cannot be empty" }
+            }
+            let _ = bloom.storage.edit_message(p.message_id.trim(), body, now_ms, seq)?
+            entity_id = p.message_id.trim()
+        },
+        .DeleteMessage => {
+            let p: bloom.protocol.DeleteMessagePayload = try {
+                std.json.decode<bloom.protocol.DeleteMessagePayload>(op.payload_json)?
+            } catch {
+                _ => fail bloom.core.DomainError.InvalidInput { message: "invalid DeleteMessagePayload JSON" }
+            }
+            if p.message_id.trim().is_empty() {
+                fail bloom.core.DomainError.InvalidInput { message: "message_id cannot be empty" }
+            }
+            let _ = bloom.storage.soft_delete_message(p.message_id.trim(), seq)?
+            entity_id = p.message_id.trim()
+        },
+        .ToggleReaction => {
+            let p: bloom.protocol.ToggleReactionPayload = try {
+                std.json.decode<bloom.protocol.ToggleReactionPayload>(op.payload_json)?
+            } catch {
+                _ => fail bloom.core.DomainError.InvalidInput { message: "invalid ToggleReactionPayload JSON" }
+            }
+            if p.message_id.trim().is_empty() || p.emoji.trim().is_empty() {
+                fail bloom.core.DomainError.InvalidInput { message: "message_id and emoji are required" }
+            }
+            bloom.storage.set_reaction(p.message_id.trim(), actor_id, p.emoji.trim(), p.active, seq)?
+            entity_id = p.message_id.trim()
+        },
+        .MarkChannelRead => {
+            let p: bloom.protocol.MarkReadPayload = try {
+                std.json.decode<bloom.protocol.MarkReadPayload>(op.payload_json)?
+            } catch {
+                _ => fail bloom.core.DomainError.InvalidInput { message: "invalid MarkReadPayload JSON" }
+            }
+            if p.channel_id.trim().is_empty() {
+                fail bloom.core.DomainError.InvalidInput { message: "channel_id cannot be empty" }
+            }
+            bloom.storage.upsert_read_cursor(actor_id, p.channel_id.trim(), p.last_read_seq)?
+            entity_id = p.channel_id.trim()
+            channel_id = p.channel_id.trim()
+        },
+    }
+
+    let ev = bloom.core.SyncEvent {
+        seq,
+        workspace_id: workspace_id.clone(),
+        op_kind: op.op_kind,
+        entity_id: entity_id.clone(),
+        channel_id: channel_id.clone(),
+        actor_id: actor_id.clone(),
+        client_op_id: op_id.clone(),
+        payload_json: op.payload_json.clone(),
+        created_at_ms: now_ms,
+    }
+    bloom.storage.append_sync_event(ev.clone())?
+    bloom.storage.record_idempotency(workspace_id, op_id, seq, entity_id)?
+
+    let ack = bloom.protocol.SyncPushAck {
+        client_op_id: op_id,
+        seq,
+        entity_id,
+        deduplicated: false,
+    }
+    (ack, .Some(ev))
+}
+
+/// Atomically applies one sync operation in a write transaction, deduplicating by `client_op_id`,
+/// and broadcasts `ServerFrame.Event` to `hub` after commit.
+pub fn apply_sync_op(
+    workspace_id: str,
+    actor_id: str,
+    op: bloom.core.PendingOp,
+    hub: RealtimeHub,
+) -> bloom.protocol.SyncPushAck needs { sql.Db, std.sys.Clock } fails { bloom.core.DomainError, sql.Error } {
+    let now_ms = wall_now_ms()
+    let (ack, maybe_ev): (bloom.protocol.SyncPushAck, Option<bloom.core.SyncEvent>) = sql.tx_write(|mut tx| {
+        provide { sql.InTx(tx.id()) } {
+            apply_sync_op_in_tx(workspace_id, actor_id, op, now_ms)?
+        }
+    })?
+
+    if maybe_ev is .Some(ev) {
+        let _ = hub.broadcast(workspace_id, bloom.protocol.ServerFrame.Event { event: ev })
+    }
+    ack
+}
+
+/// Applies a batch of client sync operations in order, returning acknowledgements and `head_seq`.
+pub fn handle_sync_push(
+    req: bloom.protocol.SyncPushRequest,
+    actor_id: str,
+    hub: RealtimeHub,
+) -> bloom.protocol.SyncPushResponse needs { sql.Db, std.sys.Clock } fails { bloom.core.DomainError, sql.Error } {
+    let ws_id = req.workspace_id.trim()
+    if ws_id.is_empty() {
+        fail bloom.core.DomainError.InvalidInput { message: "workspace_id cannot be empty" }
+    }
+    let acks: Vec<bloom.protocol.SyncPushAck> = Vec.with_capacity(req.ops.len())
+    for op in req.ops {
+        let ack = apply_sync_op(ws_id, actor_id, op.clone(), hub)?
+        acks.push(ack)
+    }
+    let head_seq = bloom.storage.head_sync_seq(ws_id)?
+    bloom.protocol.SyncPushResponse { acks, head_seq }
+}
+
+/// Returns incremental sync events strictly after `after_seq` with `has_more` pagination.
+pub fn handle_sync_pull(
+    workspace_id: str,
+    after_seq: i64,
+    limit: i64,
+) -> bloom.protocol.SyncPullResponse needs { sql.Db } fails { sql.Error } {
+    let clamped = clamp_limit(limit, 100)
+    let events = bloom.storage.list_sync_events_after(workspace_id, after_seq, clamped + 1)?
+    let has_more: bool = events.len().to_i64() > clamped
+    if has_more {
+        let _ = try events.pop()
+    }
+    let head_seq = bloom.storage.head_sync_seq(workspace_id)?
+    bloom.protocol.SyncPullResponse {
+        workspace_id: workspace_id.clone(),
+        events,
+        head_seq,
+        has_more,
+    }
+}
+
+/// Case-insensitive ASCII substring match (also matches exact UTF-8 substrings such as CJK).
+priv fn contains_ci(haystack: str, needle: str) -> bool {
+    if needle.is_empty() {
+        return true
+    }
+    if std.text.contains(haystack, needle) {
+        return true
+    }
+    let h = ascii_lower(haystack)
+    let n = ascii_lower(needle)
+    std.text.contains(h, n)
+}
+
+priv fn ascii_lower(s: str) -> str {
+    let n: u64 = s.len()
+    let out = std.bytes.Bytes.with_capacity(n)
+    for i in 0u64..n {
+        let b: u8 = s.byte(i)
+        if b >= 65u8 && b <= 90u8 {
+            out.push_byte(b + 32u8)
+        } else {
+            out.push_byte(b)
+        }
+    }
+    std.bytes.to_str(out.view_of()) ?? s.clone()
+}
+
+/// Searches messages and channels across `workspace_id`.
+pub fn handle_search(
+    workspace_id: str,
+    query_text: str,
+    limit: i64,
+) -> bloom.protocol.SearchResponse needs { sql.Db } fails { sql.Error } {
+    let q = query_text.trim()
+    let hits: Vec<bloom.protocol.SearchHit> = []
+    if q.is_empty() {
+        return bloom.protocol.SearchResponse { query: q, hits }
+    }
+    let clamped = clamp_limit(limit, 50)
+
+    let msgs = bloom.storage.search_messages_like(workspace_id, q, clamped)?
+    for m in msgs {
+        hits.push(bloom.protocol.SearchHit {
+            kind: "message",
+            id: m.id.clone(),
+            channel_id: m.channel_id.clone(),
+            title: m.sender_id.clone(),
+            snippet: m.body.clone(),
+        })
+    }
+
+    let channels = bloom.storage.list_channels(workspace_id, "")?
+    for ch in channels {
+        if hits.len().to_i64() >= clamped { break }
+        if contains_ci(ch.name, q) || contains_ci(ch.topic, q) {
+            hits.push(bloom.protocol.SearchHit {
+                kind: "channel",
+                id: ch.id.clone(),
+                channel_id: ch.id.clone(),
+                title: "#${ch.name}",
+                snippet: ch.topic.clone(),
+            })
+        }
+    }
+
+    bloom.protocol.SearchResponse { query: q, hits }
+}

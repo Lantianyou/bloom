@@ -1,0 +1,422 @@
+namespace bloom.server
+
+/// Default demo workspace identifier seeded by `seed_demo_workspace`.
+pub const DEMO_WORKSPACE_ID: str = "ws_bloom"
+
+/// Default demo workspace slug.
+pub const DEMO_WORKSPACE_SLUG: str = "bloom-studio"
+
+/// Default demo user identifier and handle.
+pub const DEMO_DEFAULT_USER_ID: str = "u_mei"
+pub const DEMO_DEFAULT_HANDLE: str = "mei"
+
+/// Deterministic baseline timestamp for seeded demo content.
+priv const SEED_BASE_MS: i64 = 1_798_070_400_000
+
+/// Idempotently seeds the realistic bilingual EN/ZH "Bloom Studio" workspace into the active `sql.Db`.
+/// Safe to invoke repeatedly across PostgreSQL (`sql.pg`) and SQLite (`sql.sqlite`).
+pub fn seed_demo_workspace() needs { sql.Db } fails { sql.Error } {
+    bloom.storage.upsert_workspace(bloom.core.Workspace {
+        id: DEMO_WORKSPACE_ID,
+        slug: DEMO_WORKSPACE_SLUG,
+        name: "Bloom Studio",
+        icon_text: "B",
+        created_at_ms: SEED_BASE_MS,
+    })?
+
+    seed_users()?
+    seed_channels()?
+    seed_messages_and_reactions()?
+    seed_initial_sync_events()?
+    bloom.storage.upsert_read_cursor("u_mei", "ch_general", 2)?
+    bloom.storage.upsert_read_cursor("u_mei", "ch_engineering", 4)?
+}
+
+priv fn seed_users() needs { sql.Db } fails { sql.Error } {
+    bloom.storage.upsert_user(bloom.core.User {
+        id: "u_mei",
+        workspace_id: DEMO_WORKSPACE_ID,
+        handle: "mei",
+        display_name: "林梅 · Mei Lin",
+        title: "Staff Systems Engineer",
+        avatar_initials: "林",
+        avatar_color: 0x6374ffu32,
+        presence: .Online,
+        status_text: "Shipping Blood native sync engine",
+    })?
+    bloom.storage.upsert_user(bloom.core.User {
+        id: "u_kenji",
+        workspace_id: DEMO_WORKSPACE_ID,
+        handle: "kenji",
+        display_name: "Kenji Sato",
+        title: "Principal Product Designer",
+        avatar_initials: "KS",
+        avatar_color: 0xe67e22u32,
+        presence: .Online,
+        status_text: "Polishing dark-mode layout tokens",
+    })?
+    bloom.storage.upsert_user(bloom.core.User {
+        id: "u_chen",
+        workspace_id: DEMO_WORKSPACE_ID,
+        handle: "chen",
+        display_name: "陈远 · Yuan Chen",
+        title: "Backend Architect",
+        avatar_initials: "陈",
+        avatar_color: 0x2ecc71u32,
+        presence: .InMeeting,
+        status_text: "PostgreSQL pool benchmark review",
+    })?
+    bloom.storage.upsert_user(bloom.core.User {
+        id: "u_elena",
+        workspace_id: DEMO_WORKSPACE_ID,
+        handle: "elena",
+        display_name: "Elena Rivera",
+        title: "Desktop UI Lead",
+        avatar_initials: "ER",
+        avatar_color: 0x9b59b6u32,
+        presence: .Away,
+        status_text: "Reviewing keyboard palette shortcuts",
+    })?
+    bloom.storage.upsert_user(bloom.core.User {
+        id: "u_bot",
+        workspace_id: DEMO_WORKSPACE_ID,
+        handle: "bloom-bot",
+        display_name: "Bloom CI Bot",
+        title: "Release Automation",
+        avatar_initials: "CI",
+        avatar_color: 0x3498dbu32,
+        presence: .Online,
+        status_text: "All staging checks passing",
+    })?
+}
+
+priv fn seed_channels() needs { sql.Db } fails { sql.Error } {
+    bloom.storage.upsert_channel(bloom.core.Channel {
+        id: "ch_general",
+        workspace_id: DEMO_WORKSPACE_ID,
+        section: "Channels",
+        name: "general",
+        topic: "Team announcements & weekly demos · 全员同步与发布公告",
+        kind: .Public,
+        unread_count: 0,
+        mention_count: 0,
+        member_count: 24,
+        is_starred: true,
+        is_muted: false,
+        last_seq: 2,
+        peer_user_id: "",
+    })?
+    bloom.storage.upsert_channel(bloom.core.Channel {
+        id: "ch_engineering",
+        workspace_id: DEMO_WORKSPACE_ID,
+        section: "Engineering",
+        name: "core-architecture",
+        topic: "Blood runtime, PostgreSQL/SQLite dual-dialect sync & RFC 6455 WS",
+        kind: .Public,
+        unread_count: 0,
+        mention_count: 0,
+        member_count: 14,
+        is_starred: true,
+        is_muted: false,
+        last_seq: 6,
+        peer_user_id: "",
+    })?
+    bloom.storage.upsert_channel(bloom.core.Channel {
+        id: "ch_design",
+        workspace_id: DEMO_WORKSPACE_ID,
+        section: "Product",
+        name: "design-systems",
+        topic: "Desktop UI typography, spacing rhythm & Lark-style Docs",
+        kind: .Public,
+        unread_count: 0,
+        mention_count: 0,
+        member_count: 9,
+        is_starred: false,
+        is_muted: false,
+        last_seq: 7,
+        peer_user_id: "",
+    })?
+    bloom.storage.upsert_channel(bloom.core.Channel {
+        id: "ch_release",
+        workspace_id: DEMO_WORKSPACE_ID,
+        section: "Engineering",
+        name: "release-ops",
+        topic: "Staging rollouts, Postgres migration drills & approval cards",
+        kind: .Private,
+        unread_count: 0,
+        mention_count: 0,
+        member_count: 6,
+        is_starred: false,
+        is_muted: false,
+        last_seq: 8,
+        peer_user_id: "",
+    })?
+    bloom.storage.upsert_channel(bloom.core.Channel {
+        id: "dm_mei_kenji",
+        workspace_id: DEMO_WORKSPACE_ID,
+        section: "Direct Messages",
+        name: "Kenji Sato",
+        topic: "Direct message with Kenji Sato",
+        kind: .Direct,
+        unread_count: 0,
+        mention_count: 0,
+        member_count: 2,
+        is_starred: false,
+        is_muted: false,
+        last_seq: 9,
+        peer_user_id: "u_kenji",
+    })?
+}
+
+priv fn seed_messages_and_reactions() needs { sql.Db } fails { sql.Error } {
+    bloom.storage.upsert_message(bloom.core.Message {
+        id: "msg_1",
+        workspace_id: DEMO_WORKSPACE_ID,
+        channel_id: "ch_general",
+        sender_id: "u_mei",
+        thread_root_id: "",
+        kind: .Text,
+        body: "Welcome to Bloom Studio! 欢迎来到 Bloom Studio — all channels, docs, and tasks sync offline-first in Blood.",
+        code_snippet: "",
+        attachment_name: "",
+        attachment_meta: "",
+        created_at_ms: SEED_BASE_MS + 60_000,
+        edited_at_ms: 0,
+        is_deleted: false,
+        is_pinned: true,
+        seq: 1,
+        client_op_id: "seed_op_1",
+        reply_count: 0,
+        reactions: [],
+    })?
+    bloom.storage.upsert_message(bloom.core.Message {
+        id: "msg_2",
+        workspace_id: DEMO_WORKSPACE_ID,
+        channel_id: "ch_general",
+        sender_id: "u_kenji",
+        thread_root_id: "",
+        kind: .FileCard,
+        body: "Uploaded the Q1 desktop design kit covering thread drawers, docs editor, and task board.",
+        code_snippet: "",
+        attachment_name: "bloom-desktop-v1-spec.fig",
+        attachment_meta: "18.4 MB · Updated 10m ago",
+        created_at_ms: SEED_BASE_MS + 180_000,
+        edited_at_ms: 0,
+        is_deleted: false,
+        is_pinned: false,
+        seq: 2,
+        client_op_id: "seed_op_2",
+        reply_count: 0,
+        reactions: [],
+    })?
+    bloom.storage.upsert_message(bloom.core.Message {
+        id: "msg_3",
+        workspace_id: DEMO_WORKSPACE_ID,
+        channel_id: "ch_engineering",
+        sender_id: "u_chen",
+        thread_root_id: "",
+        kind: .Text,
+        body: "PostgreSQL (`sql.pg`) and SQLite (`sql.sqlite`) now share one portable `sql.Db` repository layer with monotonic `sync_events`.",
+        code_snippet: "let pool = sql.pg.Pool.open_url(database_url)?\nprovide { sql.pg.Pooled(pool) } {\n    bloom.storage.init_server_schema()?\n}",
+        attachment_name: "",
+        attachment_meta: "",
+        created_at_ms: SEED_BASE_MS + 300_000,
+        edited_at_ms: 0,
+        is_deleted: false,
+        is_pinned: true,
+        seq: 3,
+        client_op_id: "seed_op_3",
+        reply_count: 0,
+        reactions: [],
+    })?
+    bloom.storage.upsert_message(bloom.core.Message {
+        id: "msg_4",
+        workspace_id: DEMO_WORKSPACE_ID,
+        channel_id: "ch_engineering",
+        sender_id: "u_mei",
+        thread_root_id: "msg_3",
+        kind: .Text,
+        body: "实测结果非常稳：幂等 `client_op_id` 在重连推流时完全不重复写库，序号严格递增。",
+        code_snippet: "",
+        attachment_name: "",
+        attachment_meta: "",
+        created_at_ms: SEED_BASE_MS + 360_000,
+        edited_at_ms: 0,
+        is_deleted: false,
+        is_pinned: false,
+        seq: 4,
+        client_op_id: "seed_op_4",
+        reply_count: 0,
+        reactions: [],
+    })?
+    bloom.storage.upsert_message(bloom.core.Message {
+        id: "msg_5",
+        workspace_id: DEMO_WORKSPACE_ID,
+        channel_id: "ch_engineering",
+        sender_id: "u_elena",
+        thread_root_id: "msg_3",
+        kind: .Text,
+        body: "Wired desktop sync loop to `/api/v1/sync/push`, `/api/v1/sync/pull`, and `/ws/v1` frames!",
+        code_snippet: "",
+        attachment_name: "",
+        attachment_meta: "",
+        created_at_ms: SEED_BASE_MS + 420_000,
+        edited_at_ms: 0,
+        is_deleted: false,
+        is_pinned: false,
+        seq: 5,
+        client_op_id: "seed_op_5",
+        reply_count: 0,
+        reactions: [],
+    })?
+    bloom.storage.upsert_message(bloom.core.Message {
+        id: "msg_6",
+        workspace_id: DEMO_WORKSPACE_ID,
+        channel_id: "ch_engineering",
+        sender_id: "u_mei",
+        thread_root_id: "",
+        kind: .Text,
+        body: "Next up: RFC 6455 WebSocket `RealtimeHub` broadcast stress test with concurrent subscribers.",
+        code_snippet: "",
+        attachment_name: "",
+        attachment_meta: "",
+        created_at_ms: SEED_BASE_MS + 480_000,
+        edited_at_ms: 0,
+        is_deleted: false,
+        is_pinned: false,
+        seq: 6,
+        client_op_id: "seed_op_6",
+        reply_count: 0,
+        reactions: [],
+    })?
+    bloom.storage.upsert_message(bloom.core.Message {
+        id: "msg_7",
+        workspace_id: DEMO_WORKSPACE_ID,
+        channel_id: "ch_design",
+        sender_id: "u_kenji",
+        thread_root_id: "",
+        kind: .Text,
+        body: "Typography check: CJK and Latin baseline alignment looks crisp across message lists and Lark-style Docs.",
+        code_snippet: "",
+        attachment_name: "",
+        attachment_meta: "",
+        created_at_ms: SEED_BASE_MS + 540_000,
+        edited_at_ms: 0,
+        is_deleted: false,
+        is_pinned: false,
+        seq: 7,
+        client_op_id: "seed_op_7",
+        reply_count: 0,
+        reactions: [],
+    })?
+    bloom.storage.upsert_message(bloom.core.Message {
+        id: "msg_8",
+        workspace_id: DEMO_WORKSPACE_ID,
+        channel_id: "ch_release",
+        sender_id: "u_bot",
+        thread_root_id: "",
+        kind: .ApprovalCard,
+        body: "Production rollout approval: Bloom Server v0.1.0 (PostgreSQL 16 + RFC 6455 WS Gateway).",
+        code_snippet: "",
+        attachment_name: "release-v0.1.0-manifest.json",
+        attachment_meta: "2 of 2 checks green · Ready to approve",
+        created_at_ms: SEED_BASE_MS + 600_000,
+        edited_at_ms: 0,
+        is_deleted: false,
+        is_pinned: false,
+        seq: 8,
+        client_op_id: "seed_op_8",
+        reply_count: 0,
+        reactions: [],
+    })?
+    bloom.storage.upsert_message(bloom.core.Message {
+        id: "msg_9",
+        workspace_id: DEMO_WORKSPACE_ID,
+        channel_id: "dm_mei_kenji",
+        sender_id: "u_kenji",
+        thread_root_id: "",
+        kind: .Text,
+        body: "Hey Mei, quick sync on the sidebar unread pill spacing after lunch? 午饭后对一下未读徽章间距？",
+        code_snippet: "",
+        attachment_name: "",
+        attachment_meta: "",
+        created_at_ms: SEED_BASE_MS + 660_000,
+        edited_at_ms: 0,
+        is_deleted: false,
+        is_pinned: false,
+        seq: 9,
+        client_op_id: "seed_op_9",
+        reply_count: 0,
+        reactions: [],
+    })?
+
+    bloom.storage.set_reaction("msg_1", "u_mei", "🎉", true, 1)?
+    bloom.storage.set_reaction("msg_1", "u_kenji", "🎉", true, 1)?
+    bloom.storage.set_reaction("msg_3", "u_mei", "🚀", true, 3)?
+    bloom.storage.set_reaction("msg_3", "u_chen", "🚀", true, 3)?
+    bloom.storage.set_reaction("msg_3", "u_elena", "👀", true, 3)?
+    bloom.storage.set_reaction("msg_8", "u_chen", "✅", true, 8)?
+}
+
+priv fn seed_initial_sync_events() needs { sql.Db } fails { sql.Error } {
+    bloom.storage.append_sync_event(bloom.core.SyncEvent {
+        seq: 1,
+        workspace_id: DEMO_WORKSPACE_ID,
+        op_kind: .SendMessage,
+        entity_id: "msg_1",
+        channel_id: "ch_general",
+        actor_id: "u_mei",
+        client_op_id: "seed_op_1",
+        payload_json: std.json.encode(bloom.protocol.SendMessagePayload {
+            message_id: "msg_1",
+            channel_id: "ch_general",
+            thread_root_id: "",
+            kind: .Text,
+            body: "Welcome to Bloom Studio! 欢迎来到 Bloom Studio — all channels, threads, and direct messages sync offline-first in Blood.",
+            code_snippet: "",
+            attachment_name: "",
+            attachment_meta: "",
+        }),
+        created_at_ms: SEED_BASE_MS + 60_000,
+    })?
+    bloom.storage.record_idempotency(DEMO_WORKSPACE_ID, "seed_op_1", 1, "msg_1")?
+
+    bloom.storage.append_sync_event(bloom.core.SyncEvent {
+        seq: 3,
+        workspace_id: DEMO_WORKSPACE_ID,
+        op_kind: .SendMessage,
+        entity_id: "msg_3",
+        channel_id: "ch_engineering",
+        actor_id: "u_chen",
+        client_op_id: "seed_op_3",
+        payload_json: std.json.encode(bloom.protocol.SendMessagePayload {
+            message_id: "msg_3",
+            channel_id: "ch_engineering",
+            thread_root_id: "",
+            kind: .Text,
+            body: "PostgreSQL (`sql.pg`) and SQLite (`sql.sqlite`) now share one portable `sql.Db` repository layer with monotonic `sync_events`.",
+            code_snippet: "let pool = sql.pg.Pool.open_url(database_url)?\nprovide { sql.pg.Pooled(pool) } {\n    bloom.storage.init_server_schema()?\n}",
+            attachment_name: "",
+            attachment_meta: "",
+        }),
+        created_at_ms: SEED_BASE_MS + 300_000,
+    })?
+    bloom.storage.record_idempotency(DEMO_WORKSPACE_ID, "seed_op_3", 3, "msg_3")?
+
+    bloom.storage.append_sync_event(bloom.core.SyncEvent {
+        seq: 9,
+        workspace_id: DEMO_WORKSPACE_ID,
+        op_kind: .ToggleReaction,
+        entity_id: "msg_8",
+        channel_id: "ch_release",
+        actor_id: "u_chen",
+        client_op_id: "seed_op_9",
+        payload_json: std.json.encode(bloom.protocol.ToggleReactionPayload {
+            message_id: "msg_8",
+            emoji: "✅",
+            active: true,
+        }),
+        created_at_ms: SEED_BASE_MS + 660_000,
+    })?
+    bloom.storage.record_idempotency(DEMO_WORKSPACE_ID, "seed_op_9", 9, "msg_8")?
+}

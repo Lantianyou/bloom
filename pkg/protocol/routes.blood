@@ -1,0 +1,11 @@
+namespace bloom.protocol
+
+/// Canonical REST & WebSocket paths shared between `bloom.server` and `bloom.sync`.
+pub const ROUTE_HEALTH: str = "/healthz"
+pub const ROUTE_AUTH_SESSION: str = "/api/v1/auth/session"
+pub const ROUTE_BOOTSTRAP: str = "/api/v1/workspaces/{workspace_id}/bootstrap"
+pub const ROUTE_CHANNEL_MESSAGES: str = "/api/v1/channels/{channel_id}/messages"
+pub const ROUTE_SYNC_PUSH: str = "/api/v1/sync/push"
+pub const ROUTE_SYNC_PULL: str = "/api/v1/sync/pull"
+pub const ROUTE_SEARCH: str = "/api/v1/search"
+pub const ROUTE_WS: str = "/ws/v1"

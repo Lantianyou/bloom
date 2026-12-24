@@ -1,0 +1,49 @@
+namespace bloom.sync
+
+pub const SYNC_ENGINE_VERSION: u32 = 1u32
+
+/// Typed recoverable errors produced by local-first persistence, conflict merge, search, and HTTP sync.
+@derive(Eq, Show)
+pub enum SyncError {
+    Domain { error: bloom.core.DomainError },
+    Storage { message: str },
+    Decode { message: str },
+    Transport { message: str },
+    HttpStatus { status: u16, message: str },
+    InvalidRequest { message: str },
+}
+
+pub fn SyncError.message(e: SyncError) -> str {
+    match e {
+        .Domain { error } => error.message()
+        .Storage { message } => "storage error: $message"
+        .Decode { message } => "decode error: $message"
+        .Transport { message } => "transport error: $message"
+        .HttpStatus { status, message } => "http $status: $message"
+        .InvalidRequest { message } => "invalid request: $message"
+    }
+}
+
+/// Returns current wall-clock Unix time in milliseconds from the ambient `std.sys.Clock`.
+pub fn now_epoch_ms() -> i64 needs { std.sys.Clock } {
+    std.sys.Clock.wall().ns / 1_000_000i64
+}
+
+/// Generates a process-unique, time-ordered local identifier with the given prefix.
+pub fn next_local_id(prefix: str) -> str needs { std.sys.Clock } {
+    let ts = now_epoch_ms()
+    let seq = std.sync.next_unique_id()
+    "${prefix}_${ts}_${seq}"
+}
+
+priv fn map_sql_err(e: sql.Error) -> SyncError {
+    SyncError.Storage { message: std.text.show(e) }
+}
+
+priv fn map_json_err(e: std.json.Bad) -> SyncError {
+    SyncError.Decode { message: std.text.show(e) }
+}
+
+priv fn map_domain_err(move e: bloom.core.DomainError) -> SyncError {
+    SyncError.Domain { error: move e }
+}

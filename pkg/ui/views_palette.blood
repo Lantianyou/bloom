@@ -1,0 +1,161 @@
+namespace bloom.ui
+
+priv enum PaletteTarget {
+    Channel { channel_id: str },
+    Person { user_id: str },
+    Pinned { channel_id: str, message_id: str },
+    ToggleTheme,
+}
+
+priv struct PaletteItem {
+    target: PaletteTarget,
+    badge: str,
+    title: str,
+    subtitle: str,
+}
+
+/// Renders the Raycast-inspired floating `Cmd+K` Fuzzy Command Palette for Enterprise IM.
+pub fn draw_command_palette(s: AppState, pal: Palette, mut v: ui.View<Msg>) {
+    let items = build_palette_items(s)
+    let ranked = filter_palette_items(s.palette_query, move items)
+
+    let scrim_st = v.style(ui.Style {
+        bg: .Some(pal.scrim)
+        overlay: true
+        blocks_input: true
+        pad: ui.Insets { left: 0.0, top: 88.0, right: 0.0, bottom: 0.0, specified: true }
+    })
+    v.col("palette_scrim", ui.Box { style: scrim_st, w: .Fill, h: .Fill, align: .Center, justify: .Start }) { mut v =>
+        let modal_st = v.style(ui.Style {
+            bg: .Some(pal.bg_overlay)
+            border: .Some(pal.border_strong)
+            border_w: 1.0
+            radius: 14.0
+            clip_children: true
+            shadow_blur: 32.0
+            shadow_dy: 14.0
+            shadow_alpha: 0.42
+        })
+        v.col("palette_modal", ui.Box { style: modal_st, w: .Fixed { pt: 620.0 }, h: .Hug }) { mut v =>
+            let top_st = v.style(ui.Style { pad: ui.Insets.xy(16.0, 12.0) })
+            v.row("p_search", ui.Box { style: top_st, w: .Fill, h: .Fixed { pt: 50.0 }, align: .Center, gap: 10.0 }) { mut v =>
+                draw_icon(mut v, "ps_ic", .Search, 16.0, pal.accent)
+                let fld_st = v.style(ui.Style {
+                    bg: .Some(ui.Color.clear())
+                    color: .Some(pal.text_primary)
+                    font: font_regular(14.5)
+                    pad: ui.Insets.xy(2.0, 2.0)
+                })
+                v.field("pal_in", "Jump to channel, teammate, or pinned message...", s.palette_query, .{ h: .Fixed { pt: 28.0 }, style: fld_st }, |move q| Msg.SetPaletteQuery { query: move q })
+                shortcut_chip(mut v, "esc", "ESC", pal)
+            }
+            hairline_h(mut v, "p_div", pal)
+
+            let list_st = v.style(ui.Style { pad: ui.Insets.xy(10.0, 10.0) })
+            v.col("p_results", ui.Box { style: list_st, w: .Fill, h: .Hug, gap: 4.0 }) { mut v =>
+                let cap_st = v.style(ui.Style { pad: ui.Insets { left: 8.0, top: 2.0, right: 8.0, bottom: 4.0, specified: true } })
+                v.row("p_cap", ui.Box { style: cap_st, w: .Fill, h: .Hug }) { mut v =>
+                    let ct = v.style(ui.Style { font: font_bold(10.0), color: .Some(pal.text_muted) })
+                    v.text("cl", "RESULTS · ${ranked.len()} MATCHES", ct)
+                }
+                let limit = if ranked.len() > 8 { 8u64 } else { ranked.len() }
+                for i in 0..limit {
+                    let it = ranked[i]
+                    let is_first = i == 0
+                    let row_st = v.style(ui.Style {
+                        bg: .Some(if is_first { pal.bg_selected } else { ui.Color.clear() })
+                        hover_bg: .Some(pal.bg_hover)
+                        radius: 8.0
+                        pad: ui.Insets.xy(10.0, 8.0)
+                    })
+                    let msg: Msg = match it.target {
+                        .Channel { channel_id } => Msg.SelectChannel { channel_id: channel_id.clone() }
+                        .Person { user_id } => Msg.OpenDirectMessage { user_id: user_id.clone() }
+                        .Pinned { channel_id, message_id } => Msg.JumpToMessage { channel_id: channel_id.clone(), message_id: message_id.clone() }
+                        .ToggleTheme => Msg.ToggleTheme
+                    }
+                    v.row("pr_$i", ui.Box { style: row_st, w: .Fill, h: .Fixed { pt: 38.0 }, align: .Center, gap: 10.0 }) { mut v =>
+                        pill_badge(mut v, "bdg", it.badge, pal.accent_soft, pal.accent)
+                        let tt = v.style(ui.Style { font: font_medium(13.0), color: .Some(pal.text_primary) })
+                        v.text("ttl", it.title, tt)
+                        let st = v.style(ui.Style { font: font_regular(11.5), color: .Some(pal.text_muted) })
+                        v.text_box("sub", it.subtitle, .Fill, .Hug, st)
+                        if is_first {
+                            shortcut_chip(mut v, "ret", "Enter", pal)
+                        }
+                    }
+                    v.on_click(move msg)
+                }
+            }
+            hairline_h(mut v, "p_fdiv", pal)
+            let foot_st = v.style(ui.Style {
+                bg: .Some(pal.bg_sidebar)
+                pad: ui.Insets.xy(14.0, 8.0)
+            })
+            v.row("p_foot", ui.Box { style: foot_st, w: .Fill, h: .Fixed { pt: 34.0 }, align: .Center, gap: 12.0 }) { mut v =>
+                let ft = v.style(ui.Style { font: font_regular(11.0), color: .Some(pal.text_muted) })
+                v.text("f1", "Fuzzy ranked via Blood pkg/fuzzy", ft)
+                v.spacer("fsp", .Fill, .Fixed { pt: 1.0 })
+                v.text("f2", "⌘1-4 Switch IM View · ⌘⇧L Theme", ft)
+            }
+        }
+    }
+}
+
+priv fn build_palette_items(s: AppState) -> Vec<PaletteItem> {
+    let items: Vec<PaletteItem> = []
+    for ch in s.channels {
+        let prefix = if ch.kind == .Direct { "@" } else { "#" }
+        items.push(PaletteItem {
+            target: .Channel { channel_id: ch.id.clone() }
+            badge: if ch.kind == .Direct { "DM" } else { "Channel" }
+            title: "$prefix${ch.name}"
+            subtitle: ch.topic.clone()
+        })
+    }
+    for u in s.users {
+        if u.id == s.current_user_id { continue }
+        items.push(PaletteItem {
+            target: .Person { user_id: u.id.clone() }
+            badge: "Person"
+            title: u.display_name.clone()
+            subtitle: "${u.title} · ${u.status_text}"
+        })
+    }
+    for m in s.messages {
+        if !m.is_pinned || m.is_deleted { continue }
+        items.push(PaletteItem {
+            target: .Pinned { channel_id: m.channel_id.clone(), message_id: m.id.clone() }
+            badge: "Pinned"
+            title: m.body.clone()
+            subtitle: "Pinned message"
+        })
+    }
+    items.push(PaletteItem {
+        target: .ToggleTheme
+        badge: "Action"
+        title: "Toggle Dark / Light Appearance (切换深浅色主题)"
+        subtitle: "Cmd+Shift+L"
+    })
+    items
+}
+
+priv fn filter_palette_items(query: str, move items: Vec<PaletteItem>) -> Vec<PaletteItem> {
+    let q = query.trim()
+    if q.is_empty() {
+        return items
+    }
+    let lines: Vec<str> = Vec.with_capacity(items.len())
+    for it in items {
+        lines.push("${it.badge} ${it.title} ${it.subtitle}")
+    }
+    let m = fuzzy.Matcher.new(.Smart)
+    let ranked = m.rank_lines(q, lines.view_of(), 8u64, .Fuzzy)
+    let out: Vec<PaletteItem> = Vec.with_capacity(ranked.len())
+    for r in ranked {
+        if r.index < items.len() {
+            out.push(items[r.index].clone())
+        }
+    }
+    out
+}

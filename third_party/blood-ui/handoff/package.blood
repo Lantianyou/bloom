@@ -1,0 +1,1 @@
+Package { name: "ui.handoff", caps: [], deps: [Dep { name: "ui.authority" }, Dep { name: "ui.doc" }] }

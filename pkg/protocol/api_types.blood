@@ -1,0 +1,118 @@
+namespace bloom.protocol
+
+@derive(Eq, Show, std.Json)
+pub struct HealthResponse {
+    pub status: str,
+    pub service: str,
+    pub dialect: str,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct AuthSessionRequest {
+    pub workspace_id: str,
+    pub user_handle: str,
+    pub display_name: str,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct AuthSessionResponse {
+    pub token: str,
+    pub user_id: str,
+    pub workspace_id: str,
+    pub expires_at_s: i64,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct WorkspaceBootstrapResponse {
+    pub workspace: bloom.core.Workspace,
+    pub current_user_id: str,
+    pub users: Vec<bloom.core.User>,
+    pub channels: Vec<bloom.core.Channel>,
+    pub messages: Vec<bloom.core.Message>,
+    pub head_seq: i64,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct SendMessagePayload {
+    pub message_id: str,
+    pub channel_id: str,
+    pub thread_root_id: str,
+    pub kind: bloom.core.MessageKind,
+    pub body: str,
+    pub code_snippet: str,
+    pub attachment_name: str,
+    pub attachment_meta: str,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct EditMessagePayload {
+    pub message_id: str,
+    pub body: str,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct DeleteMessagePayload {
+    pub message_id: str,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct ToggleReactionPayload {
+    pub message_id: str,
+    pub emoji: str,
+    pub active: bool,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct MarkReadPayload {
+    pub channel_id: str,
+    pub last_read_seq: i64,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct SyncPushRequest {
+    pub workspace_id: str,
+    pub ops: Vec<bloom.core.PendingOp>,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct SyncPushAck {
+    pub client_op_id: str,
+    pub seq: i64,
+    pub entity_id: str,
+    pub deduplicated: bool,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct SyncPushResponse {
+    pub acks: Vec<SyncPushAck>,
+    pub head_seq: i64,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct SyncPullResponse {
+    pub workspace_id: str,
+    pub events: Vec<bloom.core.SyncEvent>,
+    pub head_seq: i64,
+    pub has_more: bool,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct SearchHit {
+    pub kind: str,
+    pub id: str,
+    pub channel_id: str,
+    pub title: str,
+    pub snippet: str,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct SearchResponse {
+    pub query: str,
+    pub hits: Vec<SearchHit>,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct ApiErrorBody {
+    pub code: str,
+    pub message: str,
+}

@@ -1,0 +1,7 @@
+.blood/
+target/
+*.db
+*.db-wal
+*.db-shm
+*.log
+.DS_Store

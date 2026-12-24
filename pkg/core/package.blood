@@ -1,0 +1,6 @@
+/// Pure domain models, identifiers, rich text blocks, sync operation types, and domain errors.
+Package {
+    name: "bloom.core"
+    caps: []
+    test_caps: []
+}

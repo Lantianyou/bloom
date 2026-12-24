@@ -1,0 +1,244 @@
+namespace bloom.ui
+
+/// Renders the cross-channel active Threads hub.
+pub fn draw_threads_hub(s: AppState, pal: Palette, mut v: ui.View<Msg>) {
+    v.col("threads_main", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+        let hdr_st = v.style(ui.Style { pad: ui.Insets.xy(22.0, 0.0) })
+        v.row("th_hub_hdr", ui.Box { style: hdr_st, w: .Fill, h: .Fixed { pt: 52.0 }, align: .Center, gap: 10.0 }) { mut v =>
+            draw_icon(mut v, "ic", .Thread, 15.5, pal.accent)
+            let t_st = v.style(ui.Style { font: font_bold(15.0), color: .Some(pal.text_primary) })
+            v.text("t", "Threads · 全部话题讨论", t_st)
+            pill_badge(mut v, "cnt", "${s.active_thread_count()} active", pal.accent_soft, pal.accent)
+        }
+        hairline_h(mut v, "th_hub_div", pal)
+
+        v.scroll("th_hub_scroll", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+            let body_st = v.style(ui.Style { pad: ui.Insets.xy(24.0, 16.0) })
+            v.col("th_cards", ui.Box { style: body_st, w: .Fill, h: .Hug, gap: 12.0 }) { mut v =>
+                for i in 0..s.messages.len() {
+                    let root = s.messages[i]
+                    if !root.thread_root_id.is_empty() || root.reply_count <= 0 || root.is_deleted {
+                        continue
+                    }
+                    let ch_label = match s.find_channel(root.channel_id) {
+                        .Some(c) => "#${c.name}"
+                        .None => root.channel_id.clone()
+                    }
+                    let card_st = v.style(ui.Style {
+                        bg: .Some(pal.bg_card)
+                        hover_bg: .Some(pal.bg_hover)
+                        border: .Some(pal.border_subtle)
+                        border_w: 1.0
+                        radius: 11.0
+                        pad: ui.Insets.xy(16.0, 14.0)
+                    })
+                    let open_ch = root.channel_id.clone()
+                    let open_id = root.id.clone()
+                    v.col("thc_$i", ui.Box { style: card_st, w: .Fill, h: .Hug, gap: 8.0 }) { mut v =>
+                        v.row("top", ui.Box { w: .Fill, h: .Hug, align: .Center, gap: 8.0 }) { mut v =>
+                            pill_badge(mut v, "ch", ch_label, pal.accent_soft, pal.accent)
+                            match s.find_user(root.sender_id) {
+                                .Some(u) => {
+                                    let an = v.style(ui.Style { font: font_bold(13.0), color: .Some(pal.text_primary) })
+                                    v.text("an", u.display_name, an)
+                                }
+                                .None => ()
+                            }
+                            let tm = v.style(ui.Style { font: font_mono(10.5), color: .Some(pal.text_muted) })
+                            v.text("tm", bloom.core.format_time_hm(root.created_at_ms, 480), tm)
+                            v.spacer("sp", .Fill, .Fixed { pt: 1.0 })
+                            let rc_label = if root.reply_count == 1 { "1 reply" } else { "${root.reply_count} replies" }
+                            pill_badge(mut v, "rc", rc_label, pal.bg_elevated, pal.text_secondary)
+                        }
+                        text_wrapped(mut v, "root_body", root.body, 96u64, font_regular(13.5), pal.text_primary, 20.0)
+                        hairline_h(mut v, "rd", pal)
+                        // Latest reply preview
+                        for j in 0..s.messages.len() {
+                            let rep = s.messages[j]
+                            if rep.thread_root_id != root.id || rep.is_deleted { continue }
+                            v.row("rp_$j", ui.Box { w: .Fill, h: .Hug, align: .Center, gap: 8.0 }) { mut v =>
+                                match s.find_user(rep.sender_id) {
+                                    .Some(u) => {
+                                        user_avatar(mut v, "av", u.avatar_initials, u.avatar_color, 20.0, .None, pal.bg_card, pal)
+                                        let rn = v.style(ui.Style { font: font_medium(12.0), color: .Some(pal.text_primary) })
+                                        v.text("rn", u.display_name, rn)
+                                    }
+                                    .None => ()
+                                }
+                                let rb = v.style(ui.Style { font: font_regular(12.0), color: .Some(pal.text_secondary) })
+                                v.text_box("rb", rep.body, .Fill, .Fixed { pt: 17.0 }, rb)
+                            }
+                        }
+                    }
+                    v.on_click(Msg.OpenThread { channel_id: open_ch, message_id: open_id })
+                }
+            }
+        }
+    }
+}
+
+/// Renders the Enterprise Team Directory & Direct Messages launcher.
+pub fn draw_people_directory(s: AppState, pal: Palette, mut v: ui.View<Msg>) {
+    v.col("ppl_main", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+        let hdr_st = v.style(ui.Style { pad: ui.Insets.xy(22.0, 0.0) })
+        v.row("ppl_hdr", ui.Box { style: hdr_st, w: .Fill, h: .Fixed { pt: 52.0 }, align: .Center, gap: 10.0 }) { mut v =>
+            draw_icon(mut v, "ic", .People, 15.5, pal.accent)
+            let t_st = v.style(ui.Style { font: font_bold(15.0), color: .Some(pal.text_primary) })
+            v.text("t", "People · 组织通讯录", t_st)
+            pill_badge(mut v, "on", "${s.online_user_count()} online", pal.ok_soft, pal.ok)
+            pill_badge(mut v, "all", "${s.users.len()} members", pal.bg_elevated, pal.text_secondary)
+        }
+        hairline_h(mut v, "ppl_div", pal)
+
+        v.scroll("ppl_scroll", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+            let body_st = v.style(ui.Style { pad: ui.Insets.xy(24.0, 16.0) })
+            v.col("ppl_list", ui.Box { style: body_st, w: .Fill, h: .Hug, gap: 10.0 }) { mut v =>
+                for i in 0..s.users.len() {
+                    let u = s.users[i]
+                    let card_st = v.style(ui.Style {
+                        bg: .Some(pal.bg_card)
+                        hover_bg: .Some(pal.bg_hover)
+                        border: .Some(pal.border_subtle)
+                        border_w: 1.0
+                        radius: 10.0
+                        pad: ui.Insets.xy(16.0, 12.0)
+                    })
+                    let uid = u.id.clone()
+                    v.row("u_$i", ui.Box { style: card_st, w: .Fill, h: .Hug, align: .Center, gap: 14.0 }) { mut v =>
+                        user_avatar(mut v, "av", u.avatar_initials, u.avatar_color, 40.0, .Some(u.presence), pal.bg_card, pal)
+                        v.col("info", ui.Box { w: .Fill, h: .Hug, gap: 2.0 }) { mut v =>
+                            v.row("nm_row", ui.Box { w: .Fill, h: .Hug, align: .Center, gap: 8.0 }) { mut v =>
+                                let nm = v.style(ui.Style { font: font_bold(14.0), color: .Some(pal.text_primary) })
+                                v.text("nm", u.display_name, nm)
+                                let hd = v.style(ui.Style { font: font_mono(11.5), color: .Some(pal.text_muted) })
+                                v.text("hd", "@${u.handle}", hd)
+                                let pc = presence_color(u.presence, pal)
+                                pill_badge(mut v, "pr", presence_label(u.presence), pc.with_alpha(0.14), pc)
+                            }
+                            let rl = v.style(ui.Style { font: font_regular(12.5), color: .Some(pal.text_secondary) })
+                            v.text("rl", "${u.title} · ${u.status_text}", rl)
+                        }
+                        if u.id != s.current_user_id {
+                            let dm_btn = v.style(ui.Style {
+                                bg: .Some(pal.bg_elevated)
+                                hover_bg: .Some(pal.accent_soft)
+                                border: .Some(pal.border_strong)
+                                border_w: 1.0
+                                radius: 7.0
+                                pad: ui.Insets.xy(12.0, 6.0)
+                            })
+                            v.row("dm_btn", ui.Box { style: dm_btn, w: .Hug, h: .Fixed { pt: 30.0 }, align: .Center, gap: 6.0 }) { mut v =>
+                                draw_icon(mut v, "mi", .Messages, 13.0, pal.accent)
+                                let mt = v.style(ui.Style { font: font_medium(12.0), color: .Some(pal.text_primary) })
+                                v.text("ml", "Message", mt)
+                            }
+                            v.on_click(Msg.OpenDirectMessage { user_id: uid })
+                        } else {
+                            pill_badge(mut v, "you", "You", pal.accent_soft, pal.accent)
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Renders all Pinned IM messages across the workspace.
+pub fn draw_pinned_messages(s: AppState, pal: Palette, mut v: ui.View<Msg>) {
+    v.col("pin_main", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+        let hdr_st = v.style(ui.Style { pad: ui.Insets.xy(22.0, 0.0) })
+        v.row("pin_hdr", ui.Box { style: hdr_st, w: .Fill, h: .Fixed { pt: 52.0 }, align: .Center, gap: 10.0 }) { mut v =>
+            draw_icon(mut v, "ic", .Pin, 15.5, pal.accent)
+            let t_st = v.style(ui.Style { font: font_bold(15.0), color: .Some(pal.text_primary) })
+            v.text("t", "Pinned · 置顶重要消息", t_st)
+            pill_badge(mut v, "cnt", "${s.pinned_message_count()} pinned", pal.accent_soft, pal.accent)
+        }
+        hairline_h(mut v, "pin_div", pal)
+
+        v.scroll("pin_scroll", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+            let body_st = v.style(ui.Style { pad: ui.Insets.xy(24.0, 16.0) })
+            v.col("pin_list", ui.Box { style: body_st, w: .Fill, h: .Hug, gap: 10.0 }) { mut v =>
+                for i in 0..s.messages.len() {
+                    let m = s.messages[i]
+                    if !m.is_pinned || m.is_deleted { continue }
+                    let ch_label = match s.find_channel(m.channel_id) {
+                        .Some(c) => "#${c.name}"
+                        .None => m.channel_id.clone()
+                    }
+                    let card_st = v.style(ui.Style {
+                        bg: .Some(pal.bg_card)
+                        hover_bg: .Some(pal.bg_hover)
+                        border: .Some(pal.border_subtle)
+                        border_w: 1.0
+                        radius: 10.0
+                        pad: ui.Insets.xy(16.0, 13.0)
+                    })
+                    let j_ch = m.channel_id.clone()
+                    let j_id = m.id.clone()
+                    v.col("pm_$i", ui.Box { style: card_st, w: .Fill, h: .Hug, gap: 6.0 }) { mut v =>
+                        v.row("top", ui.Box { w: .Fill, h: .Hug, align: .Center, gap: 8.0 }) { mut v =>
+                            pill_badge(mut v, "ch", ch_label, pal.accent_soft, pal.accent)
+                            match s.find_user(m.sender_id) {
+                                .Some(u) => {
+                                    let an = v.style(ui.Style { font: font_bold(13.0), color: .Some(pal.text_primary) })
+                                    v.text("an", u.display_name, an)
+                                }
+                                .None => ()
+                            }
+                            let tm = v.style(ui.Style { font: font_mono(10.5), color: .Some(pal.text_muted) })
+                            v.text("tm", bloom.core.format_time_hm(m.created_at_ms, 480), tm)
+                        }
+                        text_wrapped(mut v, "body", m.body, 96u64, font_regular(13.5), pal.text_primary, 20.0)
+                    }
+                    v.on_click(Msg.JumpToMessage { channel_id: j_ch, message_id: j_id })
+                }
+            }
+        }
+    }
+}
+
+/// Right-hand Channel Info & Members drawer toggled from the channel header.
+pub fn draw_channel_info_drawer(s: AppState, pal: Palette, mut v: ui.View<Msg>) {
+    let drawer_st = v.style(ui.Style { bg: .Some(pal.bg_sidebar), corners: .Sharp })
+    v.col("ch_info_drawer", ui.Box { style: drawer_st, w: .Fixed { pt: 340.0 }, h: .Fill }) { mut v =>
+        let hdr_st = v.style(ui.Style { pad: ui.Insets.xy(16.0, 0.0) })
+        v.row("ci_hdr", ui.Box { style: hdr_st, w: .Fill, h: .Fixed { pt: 52.0 }, align: .Center, gap: 8.0 }) { mut v =>
+            draw_icon(mut v, "ic", .People, 15.0, pal.accent)
+            let t_st = v.style(ui.Style { font: font_bold(14.0), color: .Some(pal.text_primary) })
+            v.text("tl", "Channel Details", t_st)
+            v.spacer("sp", .Fill, .Fixed { pt: 1.0 })
+            let cls_st = v.style(ui.Style { bg: .Some(ui.Color.clear()), hover_bg: .Some(pal.bg_hover), radius: 6.0 })
+            v.row("ci_close", ui.Box { style: cls_st, w: .Fixed { pt: 26.0 }, h: .Fixed { pt: 26.0 }, align: .Center, justify: .Center }) { mut v =>
+                draw_icon(mut v, "x", .Close, 13.0, pal.text_secondary)
+            }
+            v.on_click(Msg.CloseRightPanel)
+        }
+        hairline_h(mut v, "ci_div", pal)
+
+        let body_st = v.style(ui.Style { pad: ui.Insets.xy(16.0, 16.0) })
+        v.col("ci_body", ui.Box { style: body_st, w: .Fill, h: .Fill, gap: 12.0 }) { mut v =>
+            if s.selected_channel() is .Some(ch) {
+                let sec = v.style(ui.Style { font: font_bold(10.0), color: .Some(pal.text_muted) })
+                v.text("s1", "ABOUT #${ch.name}", sec)
+                text_wrapped(mut v, "top", ch.topic, 38u64, font_regular(12.5), pal.text_secondary, 19.0)
+                hairline_h(mut v, "d1", pal)
+                v.text("s2", "ACTIVE MEMBERS (${s.users.len()})", sec)
+                for i in 0..s.users.len() {
+                    let u = s.users[i]
+                    let uid = u.id.clone()
+                    let row_st = v.style(ui.Style { hover_bg: .Some(pal.bg_hover), radius: 7.0, pad: ui.Insets.xy(6.0, 5.0) })
+                    v.row("cm_$i", ui.Box { style: row_st, w: .Fill, h: .Hug, align: .Center, gap: 9.0 }) { mut v =>
+                        user_avatar(mut v, "av", u.avatar_initials, u.avatar_color, 26.0, .Some(u.presence), pal.bg_sidebar, pal)
+                        v.col("mn", ui.Box { w: .Fill, h: .Hug, gap: 1.0 }) { mut v =>
+                            let nst = v.style(ui.Style { font: font_medium(12.5), color: .Some(pal.text_primary) })
+                            v.text("nm", u.display_name, nst)
+                            let tst = v.style(ui.Style { font: font_regular(10.5), color: .Some(pal.text_muted) })
+                            v.text("rl", u.title, tst)
+                        }
+                    }
+                    v.on_click(Msg.OpenDirectMessage { user_id: uid })
+                }
+            }
+        }
+    }
+}

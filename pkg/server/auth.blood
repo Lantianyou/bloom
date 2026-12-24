@@ -1,0 +1,217 @@
+namespace bloom.server
+
+/// Default HS256 secret for local development and tests (>= 32 bytes per RFC 7518 §3.2).
+pub const DEFAULT_JWT_SECRET: str = "bloom-dev-hs256-signing-secret-key-2026-01"
+
+/// Default JWT issuer claim (`iss`).
+pub const DEFAULT_JWT_ISSUER: str = "bloom.server"
+
+/// Default JWT audience claim (`aud`).
+pub const DEFAULT_JWT_AUDIENCE: str = "bloom.api"
+
+/// Default session token lifetime in seconds (24 hours).
+pub const DEFAULT_TOKEN_TTL_S: i64 = 86_400
+
+/// Verified session claims encoded into HS256 JWT tokens.
+@derive(Eq, Show, std.Json)
+pub struct SessionClaims {
+    pub iss: str,
+    pub sub: str,
+    pub aud: jwt.Audience,
+    pub exp: i64,
+    pub iat: i64,
+    pub workspace_id: str,
+    pub handle: str,
+}
+
+/// HS256 JWT signing and verification configuration.
+@derive(Eq, Show)
+pub struct AuthConfig {
+    pub secret: str = DEFAULT_JWT_SECRET,
+    pub issuer: str = DEFAULT_JWT_ISSUER,
+    pub audience: str = DEFAULT_JWT_AUDIENCE,
+    pub ttl_s: i64 = DEFAULT_TOKEN_TTL_S,
+}
+
+/// Returns the default development/test `AuthConfig`.
+pub fn AuthConfig.default() -> AuthConfig {
+    AuthConfig {}
+}
+
+/// Returns current wall-clock Unix time in milliseconds.
+pub fn wall_now_ms() -> i64 needs { std.sys.Clock } {
+    std.sys.Clock.wall().ns / 1_000_000
+}
+
+/// Returns current wall-clock Unix time in seconds.
+pub fn wall_now_s() -> i64 needs { std.sys.Clock } {
+    std.sys.Clock.wall().ns / 1_000_000_000
+}
+
+/// Signs an HS256 session JWT for `(user_id, workspace_id, handle)` at Unix timestamp `now_s`.
+/// Returns `(token, expires_at_s)`.
+pub fn issue_session_token(
+    cfg: AuthConfig,
+    user_id: str,
+    workspace_id: str,
+    handle: str,
+    now_s: i64,
+) -> (str, i64) fails { bloom.core.DomainError } {
+    let sk: jwt.SigningKey = try {
+        jwt.SigningKey.hs256(cfg.secret)?
+    } catch {
+        err => fail bloom.core.DomainError.Internal { message: "jwt signing key error: $err" }
+    }
+    defer sk.wipe()
+
+    let ttl = if cfg.ttl_s > 0 { cfg.ttl_s } else { DEFAULT_TOKEN_TTL_S }
+    let exp = now_s + ttl
+    let claims = SessionClaims {
+        iss: cfg.issuer.clone(),
+        sub: user_id.clone(),
+        aud: jwt.Audience.Single(cfg.audience.clone()),
+        exp,
+        iat: now_s,
+        workspace_id: workspace_id.clone(),
+        handle: handle.clone(),
+    }
+    let token: str = try {
+        jwt.sign_typed<SessionClaims>(jwt.Header.new(jwt.Algorithm.HS256), claims, sk)?
+    } catch {
+        err => fail bloom.core.DomainError.Internal { message: "jwt sign error: $err" }
+    }
+    (token, exp)
+}
+
+/// Verifies an HS256 session JWT against `cfg` at Unix timestamp `now_s`.
+pub fn verify_session_token(
+    cfg: AuthConfig,
+    token: str,
+    now_s: i64,
+) -> SessionClaims fails { bloom.core.DomainError } {
+    let vk: jwt.VerifyingKey = try {
+        jwt.VerifyingKey.hs256(cfg.secret)?
+    } catch {
+        err => fail bloom.core.DomainError.Internal { message: "jwt verifying key error: $err" }
+    }
+    defer vk.wipe()
+
+    let policy = jwt.Validation {
+        allowed_algorithms: jwt.AlgorithmSet.only(jwt.Algorithm.HS256),
+        now: now_s,
+        leeway: 30u64,
+        require_exp: true,
+        require_sub: true,
+        issuer: .Some(cfg.issuer.clone()),
+        audience: .Some(cfg.audience.clone()),
+    }
+    let verified: jwt.TypedToken<SessionClaims> = try {
+        jwt.verify_typed<SessionClaims>(token, vk, policy)?
+    } catch {
+        _ => fail bloom.core.DomainError.Unauthorized
+    }
+    verified.payload
+}
+
+/// Extracts a raw session token from `Authorization: Bearer <token>` or `?token=<token>`.
+pub fn extract_request_token(req: http.Request) -> Option<str> {
+    if req.bearer() is .Some(tok) {
+        if !tok.is_empty() {
+            return .Some(tok)
+        }
+    }
+    query_param(req, "token")
+}
+
+/// Extracts and verifies the caller's session token from an HTTP or WebSocket upgrade request.
+pub fn authenticate_request(
+    cfg: AuthConfig,
+    req: http.Request,
+) -> SessionClaims needs { std.sys.Clock } fails { bloom.core.DomainError } {
+    let .Some(tok) = extract_request_token(req) else {
+        fail bloom.core.DomainError.Unauthorized
+    }
+    verify_session_token(cfg, tok, wall_now_s())?
+}
+
+/// Parses the first query parameter matching `key` from `req.query()`, URL-decoding `+` and `%XX`.
+pub fn query_param(req: http.Request, key: str) -> Option<str> {
+    let raw_bytes: [u8] = req.query()
+    if raw_bytes.len() == 0u64 {
+        return .None
+    }
+    let raw: str = try { std.bytes.to_str(raw_bytes)? } catch { _ => return .None }
+    query_param_from_str(raw, key)
+}
+
+/// Parses the first query parameter matching `key` from a raw query string (without leading `?`).
+pub fn query_param_from_str(raw: str, key: str) -> Option<str> {
+    let n: u64 = raw.len()
+    let at: u64 = 0u64
+    while at < n {
+        let amp: u64 = at
+        while amp < n && raw.byte(amp) != 38u8 {
+            amp += 1u64
+        }
+        let eq: u64 = at
+        while eq < amp && raw.byte(eq) != 61u8 {
+            eq += 1u64
+        }
+        let k_raw: str = raw[at..eq].clone()
+        let k_dec: str = ""
+        std.enc.push_percent_decode_form_lossy(mut k_dec, k_raw)
+        if k_dec == key {
+            if eq >= amp {
+                return .Some("")
+            }
+            let v_raw: str = raw[eq + 1u64..amp].clone()
+            let v_dec: str = ""
+            std.enc.push_percent_decode_form_lossy(mut v_dec, v_raw)
+            return .Some(v_dec)
+        }
+        at = amp + 1u64
+    }
+    .None
+}
+
+/// Parses a signed base-10 integer string strictly, returning `None` on empty or malformed input.
+pub fn parse_i64_strict(s: str) -> Option<i64> {
+    let trimmed = s.trim()
+    let n: u64 = trimmed.len()
+    if n == 0u64 {
+        return .None
+    }
+    let idx: u64 = 0u64
+    let neg: bool = false
+    if trimmed.byte(0u64) == 45u8 {
+        neg = true
+        idx = 1u64
+    } else if trimmed.byte(0u64) == 43u8 {
+        idx = 1u64
+    }
+    if idx >= n {
+        return .None
+    }
+    let acc: i64 = 0
+    while idx < n {
+        let b: u8 = trimmed.byte(idx)
+        if b < 48u8 || b > 57u8 {
+            return .None
+        }
+        let d: i64 = (b - 48u8).to_i64()
+        if acc > 922_337_203_685_477_580 {
+            return .None
+        }
+        acc = acc * 10 + d
+        idx += 1u64
+    }
+    if neg { .Some(-acc) } else { .Some(acc) }
+}
+
+/// Reads an integer query parameter from `req`, returning `default_val` if absent or malformed.
+pub fn query_param_i64(req: http.Request, key: str, default_val: i64) -> i64 {
+    match query_param(req, key) {
+        .Some(v) => parse_i64_strict(v) ?? default_val,
+        .None => default_val,
+    }
+}
